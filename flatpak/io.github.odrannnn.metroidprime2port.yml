@@ -58,7 +58,12 @@ modules:
       # The 25.08 SDK ships SDL3 3.2, which Aurora's auto provider would pick; the
       # port needs 3.4 (SDL_SavePNG), so take the pinned source below instead.
       - -DAURORA_SDL3_PROVIDER=vendor
-      - -DFETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT=/run/build/metroid-prime2-port/dawn_prebuilt
+      # Dawn is built from source, as in CI: the prebuilt package this used came from
+      # Odrannnn/dawn, which is gone. Protobuf only serves Tint's IR binary and fuzzers.
+      - -DAURORA_DAWN_PROVIDER=vendor
+      - -DTINT_BUILD_IR_BINARY=OFF
+      - -DDAWN_BUILD_PROTOBUF=OFF
+      - -DFETCHCONTENT_SOURCE_DIR_DAWN=/run/build/metroid-prime2-port/dawn-src
       - -DFETCHCONTENT_SOURCE_DIR_NOD_PREBUILT=/run/build/metroid-prime2-port/nod_prebuilt
       - -DFETCHCONTENT_SOURCE_DIR_SDL=/run/build/metroid-prime2-port/sdl-src
       - -DFETCHCONTENT_SOURCE_DIR_ABSEIL-CPP=/run/build/metroid-prime2-port/abseil-cpp
@@ -95,10 +100,20 @@ modules:
       - install -Dm644 ../NOTICE /app/share/licenses/metroid-prime2-port/port-notice.txt
 
       - install -Dm644 ../extern/GamepadMotionHelpers/LICENSE /app/share/licenses/metroid-prime2-port/gamepadmotionhelpers.txt
-      # Dawn and nod come as prebuilt archives with no licence file, and the
-      # generated data tables' licences live in other repositories, so their
-      # texts are kept in the tree.
+      # nod comes as a prebuilt archive with no licence file, and the generated
+      # data tables' licences live in other repositories, so their texts are kept
+      # in the tree (as is dawn.txt, from when Dawn came prebuilt too).
       - install -Dm644 -t /app/share/licenses/metroid-prime2-port ../packaging/licenses/*.txt
+      # Dawn links in the dependencies it is built with (Abseil, SPIRV-Tools, the
+      # Vulkan headers, ...), and their notices sit below dawn-src/third_party, out
+      # of reach of the loop below, which looks one level down. They keep their
+      # paths, as tools/collect_licenses.sh files them for the other packages.
+      - |
+        (cd ../dawn-src && find third_party -type f -not -path '*/build/*' \
+            \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) -print) |
+            while IFS= read -r notice; do
+                install -Dm644 "../dawn-src/$notice" "/app/share/licenses/metroid-prime2-port/dawn-src/$notice"
+            done
       - install -Dm644 ../freetype/docs/FTL.TXT /app/share/licenses/metroid-prime2-port/freetype-FTL.txt
       # The fetched dependencies were unpacked by this manifest into their own
       # directories at the source root, so that is where their notices are. The
@@ -140,16 +155,75 @@ modules:
         # extern/musyx is upstream's submodule and unused by the port build (extern/musyx-port
         # is vendored), so, as in the CI checkouts, it is not fetched.
         disable-submodules: true
-      # Dawn and nod, pinned. Aurora fetches these with FetchContent and no hash
-      # at all, which is acceptable for a developer build and not something a
-      # published manifest should do: the digests below are what make this build
-      # reproducible rather than whatever the release host serves that day.
-      # Versions match AuroraDependencyVersions.cmake: Odrannnn/dawn v20261026.185535 (the mpp branch) and
-      # nod v2.0.0-alpha.12.
+      # Dawn's source at AURORA_DAWN_REF (118436b3), the same archive and SHA-256 as
+      # extern/aurora/cmake/AuroraDawnProvider.cmake: this fork's copy, then google/dawn.
       - type: archive
-        url: https://github.com/Odrannnn/dawn/releases/download/v20261026.185535/dawn-linux-x86_64.tar.gz
-        sha256: d85e6a4baf583e60a5c2fe06ac10893b5834a65de208a2d38d34bd16f157d08d
-        dest: dawn_prebuilt
+        url: https://github.com/edboi18-ctrl/MetroidPrime2Port/releases/download/dawn-118436b3/dawn-118436b3f8f68583eb86e811ca605dc41637e8cc.tar.gz
+        mirror-urls:
+          - https://github.com/google/dawn/archive/118436b3f8f68583eb86e811ca605dc41637e8cc.tar.gz
+        sha256: 033b1a2eca2dddc67fd9c1ca88a54b42d727f8a9f765ba669b84d9a77bb02576
+        dest: dawn-src
+      # The dependencies Dawn's Linux build uses, at the commits its DEPS file pins. Dawn's
+      # fetch script (tools/fetch_dawn_dependencies.py, which Aurora turns on) leaves a
+      # dependency alone when it is already a git checkout at that commit, so nothing is
+      # cloned during the offline build. The rest of its list (DirectX, tests, benchmarks,
+      # protobuf, glslang for Tint's command-line tools) is not built here.
+      - type: git
+        url: https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp
+        commit: df548c50b2cda67158364d3d23c63043881b391d
+        dest: dawn-src/third_party/abseil-cpp
+        disable-submodules: true
+      - type: git
+        url: https://chromium.googlesource.com/chromium/src/third_party/jinja2
+        commit: c3027d884967773057bf74b957e3fea87e5df4d7
+        dest: dawn-src/third_party/jinja2
+        disable-submodules: true
+      - type: git
+        url: https://chromium.googlesource.com/chromium/src/third_party/markupsafe
+        commit: 4256084ae14175d38a3ff7d739dca83ae49ccec6
+        dest: dawn-src/third_party/markupsafe
+        disable-submodules: true
+      - type: git
+        url: https://chromium.googlesource.com/external/github.com/glfw/glfw
+        commit: 92dcf4ce74f2e2554a98fea09be7c705c17daa5a
+        dest: dawn-src/third_party/glfw3/src
+        disable-submodules: true
+      - type: git
+        url: https://chromium.googlesource.com/external/github.com/KhronosGroup/EGL-Registry
+        commit: 3d7796b3721d93976b6bfe536aa97bbc4bce8667
+        dest: dawn-src/third_party/EGL-Registry/src
+        disable-submodules: true
+      - type: git
+        url: https://chromium.googlesource.com/external/github.com/KhronosGroup/OpenGL-Registry
+        commit: e8f7cd0e35ac8d6f5667a021ff83d04b1fec41ef
+        dest: dawn-src/third_party/OpenGL-Registry/src
+        disable-submodules: true
+      - type: git
+        url: https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Headers
+        commit: 942fe4b988359a0750b79f0ae7ed735994d3147d
+        dest: dawn-src/third_party/spirv-headers/src
+        disable-submodules: true
+      - type: git
+        url: https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Tools
+        commit: 5b5a25231a3543559b4f2cb27fe725a08b76b5d0
+        dest: dawn-src/third_party/spirv-tools/src
+        disable-submodules: true
+      - type: git
+        url: https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Headers
+        commit: f9973cd97e6f3584707e7ef1c425e336f1b92a5b
+        dest: dawn-src/third_party/vulkan-headers/src
+        disable-submodules: true
+      - type: git
+        url: https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Utility-Libraries
+        commit: 6673ca41d73d36c3c838451e66dd30dd1ec46a97
+        dest: dawn-src/third_party/vulkan-utility-libraries/src
+        disable-submodules: true
+
+      # nod, pinned. Aurora fetches it with FetchContent and no hash at all, which is
+      # acceptable for a developer build and not something a published manifest should
+      # do: the digest below is what makes this build reproducible rather than whatever
+      # the release host serves that day. The version matches AuroraDependencyVersions.cmake
+      # (v2.0.0-alpha.12).
       - type: archive
         url: https://github.com/encounter/nod/releases/download/v2.0.0-alpha.12/libnod-linux-x86_64.tar.gz
         sha256: 920adb1d2386c8728e0521f8d52809057c04bd46913433a0000ee0931d08d69f

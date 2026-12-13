@@ -5,14 +5,14 @@
 > decompilation, but they don't maintain or support this port: please report
 > problems here, not to them.
 
-**[Latest release](https://github.com/Odrannnn/MetroidPrime2Port/releases)**
+**[Latest release](https://github.com/edboi18-ctrl/MetroidPrime2Port/releases)**
 
-**Looking for the first game? See the [Metroid Prime Unbound](https://github.com/Odrannnn/MetroidPrimePort).**
+**Looking for the first game? Its port, Metroid Prime Unbound, was at Odrannnn/MetroidPrimePort, which has been taken down.**
 
 **You can find all new features and enhancements in the F1 menu (or start + back on controller)**
 **I recommend checking out Portal Transition Skip in F1 > Game!**
 
-[![Linux build](https://github.com/Odrannnn/MetroidPrime2Port/actions/workflows/linux-build.yml/badge.svg?branch=port)](https://github.com/Odrannnn/MetroidPrime2Port/actions/workflows/linux-build.yml)
+[![Linux build](https://github.com/edboi18-ctrl/MetroidPrime2Port/actions/workflows/linux-build.yml/badge.svg?branch=port)](https://github.com/edboi18-ctrl/MetroidPrime2Port/actions/workflows/linux-build.yml)
 
 A native build of **Metroid Prime 2: Echoes** for Linux, Windows, macOS, Android and (experimentally) iOS,
 rendered through Aurora (SDL3/WebGPU). There's no emulator involved. Supported
@@ -53,7 +53,7 @@ ships no disc image, and neither does any package or release built from it.
 ## Downloads
 
 Releases are published on the
-[GitHub releases page](https://github.com/Odrannnn/MetroidPrime2Port/releases).
+[GitHub releases page](https://github.com/edboi18-ctrl/MetroidPrime2Port/releases).
 **Every build needs your own disc image; none of them contains one.**
 
 | Platform | Asset |

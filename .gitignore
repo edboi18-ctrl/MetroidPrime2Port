@@ -20,6 +20,8 @@ orig/*/*
 
 # Build files
 build/
+# flatpak-builder's downloads and build cache (tools/make_flatpak.sh run from the root)
+.flatpak-builder/
 .ninja_*
 build.ninja
 
