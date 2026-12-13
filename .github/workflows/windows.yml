@@ -140,10 +140,6 @@ jobs:
           if ($LASTEXITCODE) { throw "$clang does not run" }
           "CLANG_CL=$($clang.Replace('\', '/'))" >> $env:GITHUB_ENV
 
-      # Dawn is built from source (AURORA_DAWN_PROVIDER=vendor, at AURORA_DAWN_REF), as the iOS
-      # build does: the prebuilt package this used (Odrannnn/dawn release v20261029.114630,
-      # dawn-windows-amd64.tar.gz) answers 404 since at least 2026-12-13, and the Nov 23 run only
-      # got past it by restoring _deps from the cache. Slower, but needs no release asset.
       # No precompiled headers: ccache can hand back a .pch from an earlier run,
       # which clang then rejects because cmake_pch.c is newer than it. The REL
       # module scoping step (tools/scope_module.py --format coff) finds
@@ -165,9 +161,6 @@ jobs:
           -DAURORA_SDL3_PROVIDER=vendor
           -DAURORA_SDL3_LINKAGE=static
           -DAURORA_NOD_LINKAGE=static
-          -DAURORA_DAWN_PROVIDER=vendor
-          -DTINT_BUILD_IR_BINARY=OFF
-          -DDAWN_BUILD_PROTOBUF=OFF
           -DOPENSSL_USE_STATIC_LIBS=TRUE
           -DLibUSB_LIBRARY=${{ env.LIBUSB_ROOT }}/lib/libusb-1.0.lib
           -DLibUSB_INCLUDE_PATH=${{ env.LIBUSB_ROOT }}/include/libusb-1.0
@@ -248,16 +241,6 @@ jobs:
           # The button-prompt textures are built into the executable (MP_EMBED_RESOURCES), so the
           # zip carries no loose copies.
           Get-ChildItem build-win/*.dll | Copy-Item -Destination dist/
-          # Aurora turns on Dawn's use_dxc on Windows, so Dawn loads dxcompiler.dll and dxil.dll at
-          # run time. The prebuilt package carried them; a Dawn built from source does not, so they
-          # come from the Windows SDK the build used.
-          $sdkBin = Join-Path $env:WindowsSdkVerBinPath '${{ matrix.arch }}'
-          foreach ($dll in 'dxcompiler.dll', 'dxil.dll') {
-            if (-not (Test-Path "dist/$dll")) {
-              $src = Join-Path $sdkBin $dll
-              if (Test-Path $src) { Copy-Item $src dist/; "$dll from $sdkBin" } else { "no $dll in $sdkBin" }
-            }
-          }
           if (Test-Path build-win/metroid_prime2_port.pdb) { Copy-Item build-win/metroid_prime2_port.pdb dist/ }
           # SDL3, zlib, libpng, nod and the runner's OpenSSL are linked into the
           # exe (see Configure); only Dawn's DLLs, which it loads itself, ship.
