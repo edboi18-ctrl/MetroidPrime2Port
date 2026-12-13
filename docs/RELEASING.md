@@ -87,7 +87,7 @@ assets/initial_pipeline_cache.db` and its merge line add it without a full re-re
 
 1. Bump the version (above), commit, `git push origin port`.
 2. Build every artefact from that commit, all at once:
-   - Linux: `gh workflow run linux-release.yml --ref port -R Odrannnn/MetroidPrime2Port`, then
+   - Linux: `gh workflow run linux-release.yml --ref port -R edboi18-ctrl/MetroidPrime2Port`, then
      `gh run download <id> -n metroid_prime2_port-linux` and `-n metroid_prime2_port-linux-aarch64`.
      Rename the tarballs `metroid-prime2-port-X-linux-{x86_64,aarch64}.tar.gz`; the AppImages keep
      their names. Each artifact also holds the binary's split-off debug info,
@@ -99,9 +99,9 @@ assets/initial_pipeline_cache.db` and its merge line add it without a full re-re
    - macOS: `macos.yml`; `chmod +x` the bundle's executable (artifacts lose the mode bit) and zip
      the `.app` and `licenses/` as `metroid-prime2-port-X-macos-arm64.zip`.
    - Flatpak: `tools/make_flatpak.sh` (committed `port` branch), shipped as `MetroidPrime2Port.flatpak`.
-   - Android: `gh workflow run android.yml --ref port -R Odrannnn/MetroidPrime2Port`, download
+   - Android: `gh workflow run android.yml --ref port -R edboi18-ctrl/MetroidPrime2Port`, download
      `android-apk`, ship as `metroid-prime2-port-X-android-arm64.apk`.
-   - iOS: `gh workflow run ios.yml --ref port -R Odrannnn/MetroidPrime2Port`, download
+   - iOS: `gh workflow run ios.yml --ref port -R edboi18-ctrl/MetroidPrime2Port`, download
      `metroid_prime2_port-ios`, ship `MetroidPrime2Port.ipa` as is (unsigned, experimental).
 3. Crash soak the release commit: `python3 tools/mpsoak.py --evidence-dir build/s-release-<date>/soak
    --user-dir <dir>`, where `<dir>/USA/Card A/` holds a G2ME save `.gci` (e.g. a copy of
@@ -121,7 +121,8 @@ assets/initial_pipeline_cache.db` and its merge line add it without a full re-re
    release, **not** `--prerelease`: the in-game update check (`platform/port_update_check.cpp`,
    setting `update_check`, env `MP2_UPDATE_CHECK=0`) polls `/repos/<repo>/releases/latest`, which
    GitHub's API answers only from non-pre-releases (it was a 404 while 0.6.0 and 0.6.1 were
-   pre-releases). Confirm with `gh release view vX --json assets,isPrerelease` and
+   pre-releases; it now reads that 404 as "no release yet", and `<repo>` is this fork,
+   `edboi18-ctrl/MetroidPrime2Port`, `PortUpdateCheck::kRepo`). Confirm with `gh release view vX --json assets,isPrerelease` and
    `gh api repos/<repo>/releases/latest --jq .tag_name`. The Flatpak builds on
    `org.freedesktop.Platform` 25.08 with a vendored SDL3 (3.4.10, pinned in `flatpak/*.yml`).
 

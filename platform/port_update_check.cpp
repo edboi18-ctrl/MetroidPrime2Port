@@ -133,6 +133,10 @@ struct Runtime {
       why = client.Error();
       return false;
     }
+    if (status == 404) {
+      out = Release{}; // no release published yet (releases/latest skips pre-releases): up to date
+      return true;
+    }
     if (status != 200) {
       why = "GitHub answered HTTP " + std::to_string(status);
       return false;
@@ -167,8 +171,12 @@ struct Runtime {
         continue; // switched off mid-check: keep it off
       }
       if (ok) {
-        std::fprintf(stderr, "port: update check: latest release %s, this is %s\n", release.version.c_str(),
+        if (release.version.empty()) {
+          std::fprintf(stderr, "port: update check: no release published yet, this is %s\n", current.c_str());
+        } else {
+          std::fprintf(stderr, "port: update check: latest release %s, this is %s\n", release.version.c_str(),
                        current.c_str());
+        }
         latest = release;
         checked = Now();
         error.clear();
