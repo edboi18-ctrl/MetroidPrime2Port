@@ -263,11 +263,15 @@ class ModsTests(unittest.TestCase):
                 ws.install_resource(self.source("1A2B3C4D.TXTR"), bad_mod, disc=self.disc, folder=self.mods)
 
     def test_scan_follows_the_port(self):
+        # The new resource's folder names Metroid2.pak, not the Metroid1.pak replaced below: on a
+        # case-insensitive file system (Windows) a folder metroid1.pak and a file metroid1.PAK collide.
+        disc = FakeDisc([("TXTR", 0x1A2B3C4D, "Metroid1.pak"), ("TXTR", 0x1A2B3C4D, "Metroid2.pak"),
+                         ("CMDL", 0x0BADF00D, "Metroid1.pak")], ["Metroid1.pak", "Metroid2.pak", "Audio/echoes.dsp"])
         (self.mods / "a_mod" / "sub").mkdir(parents=True)
         (self.mods / "a_mod" / "sub" / "1a2b3c4d.txtr").write_bytes(b"x")
         (self.mods / "a_mod" / "DEADBEEF.TXTR").write_bytes(b"x")
-        (self.mods / "a_mod" / "metroid1.pak").mkdir()
-        (self.mods / "a_mod" / "metroid1.pak" / "0000BEEF.TXTR").write_bytes(b"x")
+        (self.mods / "a_mod" / "metroid2.pak").mkdir()
+        (self.mods / "a_mod" / "metroid2.pak" / "0000BEEF.TXTR").write_bytes(b"x")
         (self.mods / "a_mod" / "0BADF00D.CMDL").write_bytes(b"")
         (self.mods / "a_mod" / "metroid1.PAK").write_bytes(b"x")
         (self.mods / "a_mod" / "audio").mkdir()
@@ -277,13 +281,13 @@ class ModsTests(unittest.TestCase):
         (self.mods / "a_mod" / ".git").mkdir()
         (self.mods / "a_mod" / ".git" / "1A2B3C4D.TXTR").write_bytes(b"x")
         (self.mods / ".skipped").mkdir()
-        mods = ws.scan_mods(self.mods, self.disc)
+        mods = ws.scan_mods(self.mods, disc)
         self.assertEqual([m["mod"] for m in mods], ["a_mod"])
         status = {f["file"]: f["status"] for f in mods[0]["files"]}
         self.assertEqual(status["sub/1a2b3c4d.txtr"], "replaces it in 2 PAK(s)")
         self.assertTrue(status["DEADBEEF.TXTR"].startswith("ignored: no PAK"))
         self.assertIn("folder named after a PAK", status["DEADBEEF.TXTR"])
-        self.assertEqual(status["metroid1.pak/0000BEEF.TXTR"], "added to Metroid1.pak as a new resource")
+        self.assertEqual(status["metroid2.pak/0000BEEF.TXTR"], "added to Metroid2.pak as a new resource")
         self.assertEqual(status["0BADF00D.CMDL"], "ignored: empty")
         self.assertEqual(status["metroid1.PAK"], "replaces disc file Metroid1.pak")
         self.assertEqual(status["audio/ECHOES.dsp"], "replaces disc file Audio/echoes.dsp")
@@ -333,8 +337,10 @@ class ConsoleTests(unittest.TestCase):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
         probe.close()
+        # Not a short timeout: on the Windows CI runner the refusal had not arrived within 2 s
+        # (run 49051627313 got the timeout message instead); console()'s own default is 10 s.
         with self.assertRaisesRegex(ws.WorkshopError, "Nothing is listening"):
-            ws.console(["status"], port=port, timeout=2)
+            ws.console(["status"], port=port, timeout=10)
 
 
 def be(*words):
