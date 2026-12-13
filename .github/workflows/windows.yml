@@ -49,6 +49,26 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
 
+      # ccache-action unpacks the ccache it downloads with unzip, which the windows-11-vs2026-arm64
+      # image (20261207) does not have, so the arm64 job stopped there. Unpack the same ccache
+      # release with PowerShell and put it on PATH; the action ("install: detect") then uses it.
+      # The SHA-256 is the one the action pins for this ccache.exe (dist/restore/metadata.json).
+      # The x64 image has ccache already (C:\Strawberry\c\bin).
+      - name: Install ccache (arm64)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $name = 'ccache-4.13.6-windows-aarch64'
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/ccache/ccache/releases/download/v4.13.6/$name.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP -Force
+          $exe = Join-Path $env:RUNNER_TEMP "$name\ccache.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($hash -ne '01fd8dc542a97d71ba886a861ca26ba0343bd92356fde3c72db73da3e91840a6') { throw "$exe has SHA-256 $hash" }
+          & $exe --version
+          if ($LASTEXITCODE) { throw "$exe does not run" }
+          Split-Path $exe >> $env:GITHUB_PATH
+
       - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
         with:
           key: ${{ runner.os }}-clangcl${{ matrix.suffix }}
@@ -125,6 +145,25 @@ jobs:
             build-win/_deps/*-subbuild
           key: deps-windows${{ matrix.suffix }}-${{ hashFiles('CMakeLists.txt', 'extern/aurora/**/CMakeLists.txt', 'extern/aurora/**/*.cmake') }}
 
+      # Build with the clang-cl that ships with the Visual Studio whose C++ library (STL) the build
+      # uses. The runner's standalone LLVM (C:\Program Files\LLVM) comes first on PATH, and on the
+      # windows-2025-vs2026 image of 2026-11-16 it was Clang 20 beside MSVC 14.52, whose yvals_core.h
+      # stops every file with STL1000 "expected Clang 22 or newer". Falls back to the clang-cl on PATH
+      # when Visual Studio has none; the version is printed either way.
+      - name: Pick clang-cl
+        shell: pwsh
+        run: |
+          $hostDir = if ('${{ matrix.arch }}' -eq 'arm64') { 'ARM64' } else { 'x64' }
+          $vsClang = if ($env:VCINSTALLDIR) { Join-Path $env:VCINSTALLDIR "Tools\Llvm\$hostDir\bin\clang-cl.exe" }
+          $clang = if ($vsClang -and (Test-Path $vsClang)) { $vsClang } else { (Get-Command clang-cl).Source }
+          & $clang --version
+          if ($LASTEXITCODE) { throw "$clang does not run" }
+          "CLANG_CL=$($clang.Replace('\', '/'))" >> $env:GITHUB_ENV
+
+      # Dawn is built from source (AURORA_DAWN_PROVIDER=vendor): AURORA_DAWN_REF from google/dawn,
+      # checked against its SHA-256 (cmake/AuroraDawnProvider.cmake). The prebuilt package this used
+      # (Odrannnn/dawn release v20261029.114630) and that repository's source archive answer 404;
+      # the Nov 23 run only got past it by restoring _deps from the cache.
       # No precompiled headers: ccache can hand back a .pch from an earlier run,
       # which clang then rejects because cmake_pch.c is newer than it. The REL
       # module scoping step (tools/scope_module.py --format coff) finds
@@ -133,8 +172,8 @@ jobs:
         run: >
           cmake -S . -B build-win -G Ninja
           -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DCMAKE_C_COMPILER=clang-cl
-          -DCMAKE_CXX_COMPILER=clang-cl
+          "-DCMAKE_C_COMPILER=${{ env.CLANG_CL }}"
+          "-DCMAKE_CXX_COMPILER=${{ env.CLANG_CL }}"
           -DCMAKE_C_COMPILER_TARGET=${{ matrix.target }}
           -DCMAKE_CXX_COMPILER_TARGET=${{ matrix.target }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
@@ -146,6 +185,9 @@ jobs:
           -DAURORA_SDL3_PROVIDER=vendor
           -DAURORA_SDL3_LINKAGE=static
           -DAURORA_NOD_LINKAGE=static
+          -DAURORA_DAWN_PROVIDER=vendor
+          -DTINT_BUILD_IR_BINARY=OFF
+          -DDAWN_BUILD_PROTOBUF=OFF
           -DOPENSSL_USE_STATIC_LIBS=TRUE
           -DLibUSB_LIBRARY=${{ env.LIBUSB_ROOT }}/lib/libusb-1.0.lib
           -DLibUSB_INCLUDE_PATH=${{ env.LIBUSB_ROOT }}/include/libusb-1.0
@@ -226,6 +268,16 @@ jobs:
           # The button-prompt textures are built into the executable (MP_EMBED_RESOURCES), so the
           # zip carries no loose copies.
           Get-ChildItem build-win/*.dll | Copy-Item -Destination dist/
+          # Aurora turns on Dawn's use_dxc on Windows, so Dawn loads dxcompiler.dll and dxil.dll at
+          # run time. The prebuilt package carried them; a Dawn built from source does not, so they
+          # come from the Windows SDK the build used.
+          $sdkBin = Join-Path $env:WindowsSdkVerBinPath '${{ matrix.arch }}'
+          foreach ($dll in 'dxcompiler.dll', 'dxil.dll') {
+            if (-not (Test-Path "dist/$dll")) {
+              $src = Join-Path $sdkBin $dll
+              if (Test-Path $src) { Copy-Item $src dist/; "$dll from $sdkBin" } else { "no $dll in $sdkBin" }
+            }
+          }
           if (Test-Path build-win/metroid_prime2_port.pdb) { Copy-Item build-win/metroid_prime2_port.pdb dist/ }
           # SDL3, zlib, libpng, nod and the runner's OpenSSL are linked into the
           # exe (see Configure); only Dawn's DLLs, which it loads itself, ship.
