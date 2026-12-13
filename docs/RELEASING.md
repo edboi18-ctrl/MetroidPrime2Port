@@ -121,7 +121,8 @@ assets/initial_pipeline_cache.db` and its merge line add it without a full re-re
    release, **not** `--prerelease`: the in-game update check (`platform/port_update_check.cpp`,
    setting `update_check`, env `MP2_UPDATE_CHECK=0`) polls `/repos/<repo>/releases/latest`, which
    GitHub's API answers only from non-pre-releases (it was a 404 while 0.6.0 and 0.6.1 were
-   pre-releases). Confirm with `gh release view vX --json assets,isPrerelease` and
+   pre-releases; it now reads that 404 as "no release yet", and `<repo>` is this fork,
+   `edboi18-ctrl/MetroidPrime2Port`, `PortUpdateCheck::kRepo`). Confirm with `gh release view vX --json assets,isPrerelease` and
    `gh api repos/<repo>/releases/latest --jq .tag_name`. The Flatpak builds on
    `org.freedesktop.Platform` 25.08 with a vendored SDL3 (3.4.10, pinned in `flatpak/*.yml`).
 

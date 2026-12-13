@@ -136,12 +136,18 @@ if (_aurora_dawn_provider STREQUAL "vendor")
 
     if (AURORA_DAWN_REF STREQUAL "118436b3f8f68583eb86e811ca605dc41637e8cc")
       set(_aurora_dawn_source_hash URL_HASH SHA256=033b1a2eca2dddc67fd9c1ca88a54b42d727f8a9f765ba669b84d9a77bb02576)
+      # This fork's own copy of the same archive first (a pre-release on its releases page), then
+      # google/dawn, which serves this revision only because forks share storage with their parent.
+      # CMake tries the URLs in turn; the SHA-256 above applies to whichever answers.
+      set(_aurora_dawn_source_urls
+        "https://github.com/edboi18-ctrl/MetroidPrime2Port/releases/download/dawn-118436b3/dawn-${AURORA_DAWN_REF}.tar.gz"
+        "https://github.com/google/dawn/archive/${AURORA_DAWN_REF}.tar.gz")
     else ()
       message(FATAL_ERROR "Update the Dawn source SHA-256 when changing AURORA_DAWN_REF")
     endif ()
     include(FetchContent)
     FetchContent_Declare(dawn
-      URL "https://github.com/google/dawn/archive/${AURORA_DAWN_REF}.tar.gz"
+      URL ${_aurora_dawn_source_urls}
       ${_aurora_dawn_source_hash}
       DOWNLOAD_EXTRACT_TIMESTAMP FALSE
       EXCLUDE_FROM_ALL

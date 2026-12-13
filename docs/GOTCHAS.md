@@ -206,6 +206,10 @@ Things that took real effort to find out. AGENTS.md keeps a one-line index; the 
   are MP1's verbatim - copy them from MP1 on the next bump rather than editing here. An existing build
   dir migrates the cached old version on reconfigure. `gpu.cpp` keeps Dawn's blob cache off for GL on
   Linux (Mesa `glProgramBinary` crash) but on for desktop GL on Windows.
+  **Since 2026-12 `Odrannnn/dawn` is gone** (its releases and source archives answer 404), so
+  `AuroraDawnProvider.cmake` builds Dawn from source at the same `118436b3` (iChris4/MetroidPrime2PortVR
+  8722ff76): this fork's pre-release `dawn-118436b3` first, then `google/dawn`, which serves the revision
+  through the fork network, both checked against one SHA-256 (`033b1a2e...`).
   `MP2_GRAPHICS_BACKEND=opengl` on Xvfb (llvmpipe, no DRI3) starts the device and runs the game but
   presents black (MP1 `docs/DEBUGGING.md` says the same); judge a GL picture on a real display. `MP2_GL_VERSION=3.3`
   on Mesa needs no `MESA_*_OVERRIDE`: the Dawn fork caps the context itself (log: `treated as 3.3`)
