@@ -654,7 +654,7 @@ void DrawDiscordSection() {
 }
 
 // MP1's Game > Updates section (port_update_check.h): asks GitHub's releases API for
-// Odrannnn/MetroidPrime2Port once at launch, or on "Check now".
+// this fork's repository (PortUpdateCheck::kRepo) once at launch, or on "Check now".
 void ApplyUpdateCheck() {
   const std::string& file = PortSettings::FilePath();
   const std::filesystem::path dir = file.empty() ? std::filesystem::path("./") : PortUtf8::FromUtf8(file).parent_path();

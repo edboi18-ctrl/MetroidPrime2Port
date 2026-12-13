@@ -9,7 +9,8 @@
 // even offline, until this build is that version or newer.
 namespace PortUpdateCheck {
 
-constexpr const char* kRepo = "Odrannnn/MetroidPrime2Port";
+// This fork's own releases: Odrannnn/MetroidPrime2Port, which the port came from, is gone.
+constexpr const char* kRepo = "edboi18-ctrl/MetroidPrime2Port";
 
 struct Release {
   std::string version; // "0.19.0", no leading v
