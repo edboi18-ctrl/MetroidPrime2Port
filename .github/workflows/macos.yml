@@ -1,7 +1,8 @@
 name: macos
 
 # Experimental Apple Silicon build. Start it by hand like windows.yml; it also
-# runs weekly, as windows.yml does. Not yet run on Actions.
+# runs weekly, as windows.yml does. First run on Actions 2026-12-13 (run 49061224021):
+# Dawn built from source, all tests passed, the packaged app reached main.
 on:
   workflow_dispatch:
   schedule:
