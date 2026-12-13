@@ -21,7 +21,9 @@ Inside a mod:
   bytes, and the resource is appended like a replacement). Anywhere else it is reported and ignored. The
   game finds resources by ID in every open PAK, so a world's own PAK (open while the player is in it)
   suits a new room's textures; `CPakFile::InitialHeaderLoad` reads a table of any length.
-- `.txt/.md/.json/.png/...` files are ignored silently.
+- `.txt/.md/.json/.png/...` files are ignored silently, except `materials.json`: per-material settings
+  (PBR maps and reflections) the Material Editor writes, read by the game and re-read when it changes
+  (`docs/MATERIAL_EDITOR.md`).
 
 `platform/port_mods.cpp` (scan, plan, register with Aurora's DVD overlays) runs from `main.cpp` right
 after the disc mounts; `platform/port_mods_pak.cpp` is the unit-tested PAK table / virtual file / reader
@@ -61,7 +63,8 @@ name, how many of the pack's textures the game has used so far (and how many fai
 R3M on Trilogy), the Use the texture pack switch (`texture_pack`), Reload texture pack and
 Import texture pack .zip... (desktop). Android: Choose texture pack folder... copies the pick to
 `<user>/user_textures.new`, which `PortTextures` swaps in (Remove texture pack deletes it). Console:
-`reloadmods`.
+`reloadmods`. `<user>/user_textures` is created at startup (MP1 sync 34), so there is a folder to drop a
+pack into; a low-memory sweep thins the pack's textures (docs/SETTINGS.md, Texture-pack memory).
 
 **Texture roles from the disc (for PBR, step 1 of `docs/research/PBR_TEXTURES.md`).** No play needed:
 `python tools/pbr/disc_texture_scan.py "<Echoes>.iso"` (an `.iso`, `.gcm` or `.ciso`; RVZ/WIA/GCZ need

@@ -167,14 +167,17 @@
 #include "port_pointer.h"
 #include "port_mouse.h"
 #include "port_livesplit.h"
+#include "port_material_overrides.h"
 #include "port_overlay.h"
 #include "port_savestate.h"
 #include "port_warp.h"
 #include "MetroidPrime/PortScanTarget.hpp"
+#include "MetroidPrime/PortSkipFrontEnd.hpp"
 #ifdef TARGET_PC
 #include "port_console.h"
 #endif
 #include "port_freecam.h"
+#include "port_third_person.h"
 #endif
 
 #include <alloca.h>
@@ -870,7 +873,22 @@ void CStateManager::PreRender(uint playerIndex) {
   mStateManagerContainer->mRenderLastAfterCameraFilters.clear();
   mProjectedShadows = nullptr;
 
+#ifdef TARGET_PC
+  // Port (MP1 #283): once per update for each player, as retail's one render per update did. An
+  // open door pings its occluded neighbour every Think and CGameArea::PreRender takes that ping;
+  // rendered twice between Thinks (frame rates above the simulation's) the second call counted
+  // the area as unwatched and it dropped and reloaded its textures over and over.
+  {
+    static uint sLastUpdate[4] = {~0u, ~0u, ~0u, ~0u};
+    uint& lastUpdate = sLastUpdate[playerIndex & 3];
+    if (lastUpdate != mUpdateFrameIdx) {
+      lastUpdate = mUpdateFrameIdx;
+      mWorld->PreRender();
+    }
+  }
+#else
   mWorld->PreRender();
+#endif
   BuildDynamicLightListForWorld();
   const CGameCamera* camera = mCameraManager->GetCurrentCamera(*this, true);
 #ifdef TARGET_PC
@@ -1515,9 +1533,83 @@ void CStateManager::PortCaptureProbeFace() {
 }
 #endif
 
+#ifdef TARGET_PC
+// Port: Quality > Volumetric fog (GXPortVolumetricFog with GX_PORT_FOG_FROM_GX, lib/gfx/volfog_gx.hpp).
+// Aurora makes the froxels let through to each depth what the GX fog set now lets through there, lit
+// by its colour; the noise (Quality > Fog wisps) thickens and thins it in drifting wisps that average
+// out to GX's density. The draws GX fogs take it in place of their GX fog until
+// GXPortVolumetricFogEnd; the sky (the far plane) is left alone, as GX fog leaves it. False with no fog.
+static bool PortDrawVolumetricFog(float time) {
+  GXFogType type;
+  float start;
+  float end;
+  float fogNear;
+  float fogFar;
+  GXColor color;
+  CGX::GetFog(&type, &start, &end, &fogNear, &fogFar, &color);
+  const CGraphics::CProjectionState& proj = CGraphics::GetProjectionState();
+  if (type == GX_FOG_NONE || !proj.IsPerspective() || !(proj.GetNear() > 0.f)) {
+    return false;
+  }
+  GXPortFogParams p;
+  memset(&p, 0, sizeof(p));
+  // View space is GX's: right, up, towards the camera; CGraphics' view has right, forward, up as columns.
+  const CTransform4f& view = CGraphics::GetViewMatrix();
+  const CVector3f eye = view.GetTranslation();
+  const float rows[3][4] = {
+      {view.Get00(), view.Get02(), -view.Get01(), eye.GetX()},
+      {view.Get10(), view.Get12(), -view.Get11(), eye.GetY()},
+      {view.Get20(), view.Get22(), -view.Get21(), eye.GetZ()},
+  };
+  memcpy(p.viewToWorld, rows, sizeof(rows));
+  const float zNear = proj.GetNear();
+  p.frustum[0] = proj.GetLeft() / zNear;
+  p.frustum[1] = proj.GetRight() / zNear;
+  p.frustum[2] = proj.GetBottom() / zNear;
+  p.frustum[3] = proj.GetTop() / zNear;
+  p.depth[0] = zNear;
+  p.depth[1] = proj.GetFar();
+  p.depth[2] = CGraphics::GetDepthNear();
+  p.depth[3] = CGraphics::GetDepthFar();
+  p.fog[0] = proj.GetFar(); // Aurora sets the range, density, scatter and absorb from the GX fog
+  p.fog[3] = 1.f;
+  // No height term (GX fog is as thick at every height); the noise: about one feature every few
+  // units, drifting with a light breeze.
+  static const float kNoiseFrequency = 0.05f;
+  static const float kWind[3] = {0.35f, 0.f, 0.12f};
+  p.shape[0] = 0.f;
+  p.shape[1] = 1.f;
+  p.shape[2] = kNoiseFrequency;
+  p.shape[3] = static_cast< float >(PortOverlay::FogWisps()) / 100.f;
+  for (int i = 0; i < 3; ++i) {
+    p.noise[i] = -kWind[i] * time;
+  }
+  // The fog colour as GXSetFog was given it (GX's register holds black while an additive blend is set).
+  p.colorB[0] = static_cast< float >(color.r) / 255.f;
+  p.colorB[1] = static_cast< float >(color.g) / 255.f;
+  p.colorB[2] = static_cast< float >(color.b) / 255.f;
+  p.colorB[3] = 1.f;
+  p.pad[0] = GX_PORT_FOG_FROM_GX | GX_PORT_FOG_KEEP_SKY;
+  GXPortVolumetricFog(&p);
+  return true;
+}
+#endif
+
 void CStateManager::DrawWorld(const CInGameGuiManagerSet& gui) {
   CScopedProfiler profile(rstl::string_l("*TotalDrawWorld"), true);
+#ifdef TARGET_PC
+  // The material editor's saves: read again when a materials.json changed (every couple of seconds).
+  PortMaterialOverrides::Poll();
+#endif
+#ifdef TARGET_PC
+  // Port: the sorted buckets are bigger on PC (CCubeRenderer.cpp's Buckets, about 1 MiB): too much
+  // for the stack (a Windows thread's is 1 MiB in all), so they live in one block made at first use.
+  // DrawWorld doesn't nest (ReleaseRendererWorkspace at its end), so one block serves every call.
+  static void* sPortRendererWorkspace = malloc(GetRendererWorkspaceSize());
+  SetRendererWorkspace(sPortRendererWorkspace);
+#else
   SetRendererWorkspace(alloca(GetRendererWorkspaceSize()));
+#endif
 
   const CPlayerState::EPlayerVisor visor = mPlayerState->GetActiveVisor(*this);
   #ifdef TARGET_PC
@@ -1552,6 +1644,15 @@ void CStateManager::DrawWorld(const CInGameGuiManagerSet& gui) {
   // F1 > Debug > Rendering > Collision "Only": nothing of the world is drawn but Samus and the
   // collision view (port_collision_view.h).
   const bool portCollisionOnly = PortCollisionView::Only();
+  // Quality > Volumetric fog: the GX fog drawn as volumetric, from before the world's first draw to
+  // the end of the area loop (the rain and flakes after it keep their own black fade). The camera's
+  // area is drawn last (area_sorter), so its fog (or the camera's own, under water) is the one.
+  bool portVolFog = false;
+  if (!portCollisionOnly && PortOverlay::VolumetricFog() && !IsMultiplayer() && !areas.empty() &&
+      (visor == CPlayerState::kPV_Combat || visor == CPlayerState::kPV_Scan)) {
+    SetupFogForArea(*areas[areas.size() - 1]);
+    portVolFog = PortDrawVolumetricFog(presentedTime);
+  }
   if (!portCollisionOnly) {
 #endif
   RenderActorQueue(mStateManagerContainer->mRenderBeforeAreas,
@@ -1604,8 +1705,22 @@ void CStateManager::DrawWorld(const CInGameGuiManagerSet& gui) {
       gpRender->DrawSortedGeometry(mode, -2);
     }
   }
+#ifdef TARGET_PC
+  if (portVolFog) {
+    GXPortVolumetricFogEnd();
+  }
+#endif
 
 #ifdef TARGET_PC
+  // Port: the fog the world was just drawn with, for the ambient occlusion below. The areas are drawn
+  // with the camera's own area last (area_sorter), so this is its fog, or the camera's (the water's
+  // with the camera under the surface). The env effects set their own black fog for the rain, snow
+  // and underwater flakes (CEnvFxManager::SetupSnowTevs and the like) and leave it set.
+  GXFogType portWorldFogType;
+  float portWorldFog[4];
+  GXColor portWorldFogColor;
+  CGX::GetFog(&portWorldFogType, &portWorldFog[0], &portWorldFog[1], &portWorldFog[2], &portWorldFog[3],
+              &portWorldFogColor);
   if (!portCollisionOnly)
 #endif
   {
@@ -1645,12 +1760,24 @@ void CStateManager::DrawWorld(const CInGameGuiManagerSet& gui) {
       static_assert(sizeof(PortAo::Params) == sizeof(GXPortAoParams));
       GXPortAoParams params;
       memcpy(&params, &ao, sizeof(params));
+      // Aurora takes the fog current at the command as the world's: the world's, then back to what
+      // the env effects left for what follows, as retail has it.
+      GXFogType envFogType;
+      float envFog[4];
+      GXColor envFogColor;
+      CGX::GetFog(&envFogType, &envFog[0], &envFog[1], &envFog[2], &envFog[3], &envFogColor);
+      CGX::SetFog(portWorldFogType, portWorldFog[0], portWorldFog[1], portWorldFog[2], portWorldFog[3],
+                  portWorldFogColor);
       GXPortAmbientOcclusion(&params);
+      CGX::SetFog(envFogType, envFog[0], envFog[1], envFog[2], envFog[3], envFogColor);
     }
   }
 #endif
   if (visor == CPlayerState::kPV_Scan) {
     CScopedProfiler visorProfile(rstl::string_l("*GameVisor"), true);
+#ifdef TARGET_PC
+    CPortPipelineContextScope globalPipelines(AURORA_PIPELINE_CONTEXT_GLOBAL);
+#endif
     CapturePlayerTextures();
     mCurrentRenderPlayer->GetTargeting()->Draw(*this, gui);
   }
@@ -1670,14 +1797,16 @@ void CStateManager::DrawWorld(const CInGameGuiManagerSet& gui) {
     CPortPipelineContextScope globalPipelines(AURORA_PIPELINE_CONTEXT_GLOBAL);
     // Port (MP1 5fb236a91): the arm cannon is drawn at retail's FOV whatever the FOV setting, like
     // a view-model FOV in other shooters; otherwise a wide view shrinks it and pushes it into the
-    // corner. Morph ball and scripted cameras keep their own FOVs.
+    // corner. Morph ball and scripted cameras keep their own FOVs. The cannon's FOV is a setting
+    // (MP1 ae213ea30, retail 55), and "Arm cannon follows FOV" keeps the world's projection.
     const CGameCamera& gunCam = *mCameraManager->GetCurrentCamera(*this, true);
-    const bool gunFov = mCameraManager->IsInFPCamera() &&
-                        gunCam.GetFov() != CCameraManager::sFirstPersonFOV;
+    // Not in third person: its grapple beam leaves the body's hand, in the world's view.
+    const bool gunFov = mCameraManager->IsInFPCamera() && !PortThirdPerson::Active() &&
+                        PortOverlay::GunOwnFov(gunCam.GetFov());
     const CGraphics::CProjectionState gunProj = CGraphics::GetProjectionState();
     if (gunFov) {
       const CViewport& gunViewport = CGraphics::GetViewport();
-      gpRender->SetPerspective(CCameraManager::sFirstPersonFOV,
+      gpRender->SetPerspective(PortOverlay::GunDrawFov(gunCam.GetFov()),
                                static_cast< float >(gunViewport.mWidth),
                                static_cast< float >(gunViewport.mHeight),
                                gunCam.GetNearClipDistance(), gunCam.GetFarClipDistance());
@@ -2679,7 +2808,11 @@ CStateManager::~CStateManager() {
     PortLiveSplit::GameSessionEnd(gpGameState->GetTotalPlayTime());
     PortOverlay::ClearGameTime();
   }
+  // The overlay's world readout tells it a world runs (F1's card import is locked in game); no
+  // update clears it once this manager is gone, until the front end's or the next game's publishes.
+  PortOverlay::SetGameState(0u, -1, nullptr);
   PortSaveState::Forget(this);
+  PortThirdPerson::Reset();
 #endif
   mTearingDown = true;
   CMemory::OffsetFakeStatics(-(mObjectLists.size() * sizeof(CObjectList) +
@@ -3420,7 +3553,8 @@ void CStateManager::ApplyDamage(TUniqueId damagerId, TUniqueId damageeId, TUniqu
         useWeaponDirection ? damagee->GetDamageVulnerability(position, direction, info)
                            : damagee->GetDamageVulnerability();
 #ifdef TARGET_PC
-    if (const char* dbg = std::getenv("MP2_DEBUG_BALL"); dbg != nullptr) {
+    static const bool sDebugBallDamage = std::getenv("MP2_DEBUG_BALL") != nullptr;
+    if (sDebugBallDamage) {
       {
         std::fprintf(stderr,
                      "[ball] applydamage to %04x eid %04x: weapon %d hits %d damage %.1f "
@@ -3512,7 +3646,14 @@ CDamageInfo CStateManager::GetModifiedDamageInfo(TUniqueId damager, TUniqueId ow
     return damage;
   }
 
+#ifdef TARGET_PC
+  // Port: custom difficulty (F1 > Game > Difficulty) scales the player's damage to enemies at
+  // the same point as Hard, on top of a Hard file's own multiplier.
+  const float portDealt = IsMultiplayer() ? 1.f : PortOverlay::DamageDealtMultiplier();
+  if ((gpGameState->GetHardModeEnabled() || portDealt != 1.f) &&
+#else
   if (gpGameState->GetHardModeEnabled() &&
+#endif
       TCastToConstPtr< CPlayer >(GetObjectById(owner)) != nullptr) {
     bool aiDamage = false;
     if (TCastToConstPtr< CPatterned >(GetObjectById(damagee)) != nullptr) {
@@ -3524,7 +3665,15 @@ CDamageInfo CStateManager::GetModifiedDamageInfo(TUniqueId damager, TUniqueId ow
       }
     }
     if (aiDamage) {
+#ifdef TARGET_PC
+      CDamageInfo result = gpGameState->GetHardModeEnabled()
+                               ? NGunUtils::DifficultyModifyDamageInfo(damage)
+                               : damage;
+      result.MultiplyDamage(portDealt);
+      return result;
+#else
       return NGunUtils::DifficultyModifyDamageInfo(damage);
+#endif
     }
   }
   return damage;
@@ -3629,6 +3778,12 @@ bool CStateManager::ApplyLocalDamage(const CVector3f& pos, const CVector3f& dir,
         break;
       }
     }
+#ifdef TARGET_PC
+    // Port: custom difficulty (F1 > Game > Difficulty), every damage type, single player only.
+    if (!IsMultiplayer()) {
+      useDamage *= PortOverlay::DamageTakenMultiplier();
+    }
+#endif
 
     float damageReduction = 0.0f;
     const EWeaponType weaponType = EWeaponType(damageInfo.GetWeaponMode().GetRawType());
@@ -4102,7 +4257,9 @@ void CStateManager::ShowPausedHUDMemo(CAssetId strg, float time) {
 
 void CStateManager::SendScriptMsg(const CScriptMsg& msg) {
 #ifdef TARGET_PC
-  if (std::getenv("MP2_DEBUG_BALL") != nullptr && msg.GetMessage() == kSM_SetToZero) {
+  // Read once: this runs for every script message.
+  static const bool sDebugBall = std::getenv("MP2_DEBUG_BALL") != nullptr;
+  if (sDebugBall && msg.GetMessage() == kSM_SetToZero) {
     std::fprintf(stderr, "[ball] queue SetToZero -> %04x from %04x (depth %d)\n",
                  msg.GetId().Value(), msg.GetSenderId().Value(), int(mScriptMsgs.GetCount()));
   }
@@ -4581,6 +4738,13 @@ void CStateManager::Update(float inputDt, CArchitectureQueue& queue) {
 #endif
   float dt = inputDt;
   float cameraDt = inputDt;
+#ifdef TARGET_PC
+  // Port: Elevator and light beam cutscenes = Fast runs an elevator's or a light beam teleporter's
+  // departure and arrival cutscenes at the game's own double speed. Asked every update: it also
+  // times out an arrival that starts no cutscene.
+  const bool portTravelFast = PortOverlay::TravelSequenceActive(mUpdateFrameIdx, inputDt) &&
+                              PortOverlay::TravelCutscenes() == PortOverlay::kTravelCutscenes_Fast;
+#endif
   if (mCameraManagers[0]->IsInCinematicCamera()) {
     const CCinematicCamera* camera = mCameraManagers[0]->GetCinematicCamera();
     if ((camera->GetFlags() & 0x200) != 0) {
@@ -4592,6 +4756,7 @@ void CStateManager::Update(float inputDt, CArchitectureQueue& queue) {
         // game's own double speed.
         || (PortOverlay::RotatingRooms() == PortOverlay::kRotatingRooms_Fast &&
             PortOverlay::RotatingSequenceActive(mUpdateFrameIdx))
+        || portTravelFast
 #endif
     ) {
       dt *= 2.f;
@@ -4731,6 +4896,8 @@ void CStateManager::Update(float inputDt, CArchitectureQueue& queue) {
     // LiveSplit feed (game time, upgrade splits).
     PortOverlay::NoteGameTime(gpGameState->GetTotalPlayTime());
     if (PortOverlay::ConsumeReturnToTitleRequest()) {
+      // The special menu's card load arms the skip only now, as the game really quits.
+      PortSkipFrontEnd::ArmQueuedCardLoad();
       gpMain->SetRestartMode(CMain::kRM_Default);
       QuitGame();
     }
@@ -4873,6 +5040,10 @@ void CStateManager::Update(float inputDt, CArchitectureQueue& queue) {
     for (uint player = 0; player < mNumPlayers; ++player) {
       mCameraManagers[player]->Update(cameraDt, *this);
     }
+#ifdef TARGET_PC
+    // Port: the third-person camera follows the first-person one it moves back from.
+    PortThirdPerson::Update(*this, cameraDt);
+#endif
   }
   ThinkNewObjects(dt);
   if (mGameState != kGS_Paused) {

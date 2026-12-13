@@ -3,6 +3,7 @@
 #include "../gfx/bloom.hpp"
 #include "../gfx/ssao.hpp"
 #include "../gfx/volfog.hpp"
+#include "../gfx/volfog_gx.hpp"
 #include "../gfx/thermal.hpp"
 #include "../gfx/xray.hpp"
 #include "../gfx/depth_peek.hpp"
@@ -239,6 +240,63 @@ struct DrawCache {
 };
 DrawCache sDrawCache;
 
+// Port: a vertex array is copied into a frame's storage once, not once per slot and bind. The game
+// sets a model's arrays again for each of its draws that follows another model's, and CCubeModel
+// binds one UV array to all eight TEX slots, so the per-slot copy (AttrArray::cachedRange) put the
+// same bytes into a frame many times: ~4.1 of the ~5 MB a Temple Grounds frame copied. Keyed by
+// pointer and size, like the per-slot copy; it lasts until the frame's recording ends
+// (clear_frame_arrays), and a write the game makes to an array mid-frame is picked up after it
+// clears the array (CGX::ClearArray, as the swarms and CFoldySurface do).
+// MP2_GX_ARRAY_REUSE=0 copies per slot again (A/B).
+struct FrameArrayKey {
+  const void* data;
+  u32 size;
+  bool operator==(const FrameArrayKey&) const = default;
+  template <typename H>
+  friend H AbslHashValue(H h, const FrameArrayKey& key) {
+    return H::combine(std::move(h), key.data, key.size);
+  }
+};
+absl::flat_hash_map<FrameArrayKey, gfx::Range> sFrameArrays;
+
+bool frame_array_reuse() noexcept {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MP2_GX_ARRAY_REUSE");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
+// The frame's copy of the array, made now if this frame has none; an overflowed range is not kept.
+gfx::Range frame_array_range(const void* data, u32 size, int attr) noexcept {
+  const bool reuse = frame_array_reuse();
+  if (reuse) {
+    if (const auto it = sFrameArrays.find(FrameArrayKey{data, size}); it != sFrameArrays.end()) {
+      perf::count(AURORA_PERF_ARRAY_REUSE);
+      return it->second;
+    }
+  }
+  // Port diagnostic (see gfx/recording.cpp's push_storage): the frame's storage is bounded, and
+  // this is the upload that usually fills it.
+  static const bool sLog = std::getenv("MP2_GX_STORAGE_LOG") != nullptr;
+  if (sLog) {
+    std::fprintf(stderr, "[gx-storage] vertex array %d: %u bytes at %p\n", attr, size, data);
+  }
+  const gfx::Range range = gfx::push_storage(static_cast<const uint8_t*>(data), size);
+  perf::count(AURORA_PERF_ARRAY_UPLOAD);
+  perf::count(AURORA_PERF_ARRAY_UPLOAD_BYTES, size);
+  if (reuse && range.size != 0 && !gfx::overflowed(range)) {
+    sFrameArrays.emplace(FrameArrayKey{data, size}, range);
+  }
+  return range;
+}
+
+void forget_frame_array(const void* data, u32 size) noexcept {
+  if (data != nullptr) {
+    sFrameArrays.erase(FrameArrayKey{data, size});
+  }
+}
+
 FogRangeLutKey fog_range_lut_key() noexcept {
   const auto& state = g_gxState.fog;
   const f32 logicalWidth = std::max(g_gxState.logicalViewport.width, 1.f);
@@ -381,6 +439,8 @@ ProcessResult process(const u8* data, u32 size) noexcept {
       for (auto& array : g_gxState.arrays) {
         array.cachedRange = {};
       }
+      // sFrameArrays stays: GPUMemory issues this each time its ring wraps (about once a frame),
+      // and the ring holds skinning matrices and line strips, never a POS..TEX7 array.
       g_gxState.dirty |= DirtyImmediates;
       break;
     }
@@ -744,14 +804,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     }
     auto& array = state.arrays[i];
     if (array.cachedRange.size == 0 && !resident::array_range(array.data, array.size, array.cachedRange)) {
-      // Port diagnostic (see gfx/recording.cpp's push_storage): the frame's storage is bounded, and
-      // this is the upload that usually fills it.
-      static const bool sLog = std::getenv("MP2_GX_STORAGE_LOG") != nullptr;
-      if (sLog) {
-        std::fprintf(stderr, "[gx-storage] vertex array %d: %zu bytes at %p\n", i, array.size,
-                     array.data);
-      }
-      array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+      array.cachedRange = frame_array_range(array.data, array.size, i);
       if (drop_overflowed_draw(array.cachedRange, "storage")) {
         array.cachedRange = {};
         return;
@@ -767,8 +820,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
                              // an offscreen pass or a colour pass must not keep an HDR pipeline, or back.
                              cache.config.shaderConfig.sceneHdr == gfx::scene_hdr_pass_active() &&
                              // A lit config made before aurora_set_per_pixel_lighting changed.
+                             // An actor decal never shades per pixel (gx.cpp clears it).
                              cache.config.shaderConfig.perPixelLight ==
-                                 wants_per_pixel_light(cache.config.shaderConfig);
+                                 (cache.config.shaderConfig.actorDecal == 0 &&
+                                  wants_per_pixel_light(cache.config.shaderConfig));
   if (!pipelineValid) {
     const bool hadPipeline = cache.hasPipeline;
     const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
@@ -781,8 +836,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     // A frame switches pipelines hundreds of times between a few hundred configs. The config's
     // hash is the pipeline's ref, so a config seen before reuses its shader info and shadow
     // pipeline without the second lookup (shader info depends on the config alone). With blocking
-    // pipelines the lookup must still happen, since it is what waits for this draw's pipeline.
-    const bool blocking = blocking_pipelines();
+    // pipelines the lookup must still happen, since it is what waits for this draw's pipeline (the
+    // memo's touch_pipeline is true for one still being built, too). GXPortSetBlockingDraws asks it
+    // for the draws in between.
+    const bool blocking = blocking_pipelines() || state.blockingDraws;
     const gfx::PipelineRef ref = xxh3_hash(cache.config, static_cast<HashType>(gfx::ShaderType::GX));
     auto memoIt = blocking ? sPipelineMemo.end() : sPipelineMemo.find(ref);
     if (memoIt != sPipelineMemo.end() && gfx::touch_pipeline(ref) &&
@@ -1289,6 +1346,10 @@ void handle_aurora(ByteReader& reader) noexcept {
         // Endianness is baked into the shader
         g_gxState.dirty |= DirtyPipeline;
       }
+      if (newData == nullptr) {
+        // CGX::ClearArray: the next bind of the array copies it again, even within the frame.
+        forget_frame_array(array.data, array.size);
+      }
       array.data = newData;
       array.size = arraySize;
       array.le = le;
@@ -1550,10 +1611,10 @@ void handle_aurora(ByteReader& reader) noexcept {
       word = reader.read<u32>();
     }
     std::memcpy(&params, words, sizeof(params));
-    // The fog the world was just drawn with: the composite keeps its share of each pixel.
+    // The fog the world was drawn with (the game sets it around the command): the composite weakens
+    // the obscurance by its share of each pixel.
     const auto& state = g_gxState.fog;
     const gfx::ssao::Fog fog{
-        .color = {state.color.x(), state.color.y(), state.color.z(), state.color.w()},
         .a = state.a,
         .b = state.b,
         .c = state.c,
@@ -1574,6 +1635,63 @@ void handle_aurora(ByteReader& reader) noexcept {
     } else if (g_gxState.waterReflect != stage) {
       g_gxState.waterReflect = stage;
       g_gxState.dirty |= DirtyPipeline;
+    }
+  } else if (subCmd == GX_AURORA_PORT_WATER_WAVES) {
+    std::array<Vec4<float>, GX_PORT_WATER_WAVE_ROWS> waves{};
+    for (auto& row : waves) {
+      const f32 x = reader.read<f32>();
+      const f32 y = reader.read<f32>();
+      const f32 z = reader.read<f32>();
+      const f32 w = reader.read<f32>();
+      row = {x, y, z, w};
+    }
+    const f32 requested = waves[0].x();
+    const u8 count = requested >= 1.f ? static_cast<u8>(std::min(requested, f32(GX_PORT_WATER_WAVES))) : 0; // NaN -> 0
+    waves[0] = {static_cast<f32>(count), 0.f, 0.f, 0.f};
+    if ((g_gxState.waterWaveCount > 0) != (count > 0)) {
+      g_gxState.dirty |= DirtyPipeline;
+    }
+    if (g_gxState.waterWaveCount != count || g_gxState.waterWaves != waves) {
+      g_gxState.waterWaves = waves;
+      g_gxState.waterWaveCount = count;
+      g_gxState.dirty |= DirtyUniform;
+    }
+  } else if (subCmd == GX_AURORA_PORT_SURFACE_PBR_PARAMS) {
+    f32 v[5];
+    for (f32& x : v) {
+      x = reader.read<f32>();
+    }
+    const auto clampTo = [](f32 x, f32 hi) { return x >= 0.f ? (x <= hi ? x : hi) : 0.f; }; // NaN -> 0
+    const Vec4<float> params{clampTo(v[0], 4.f), clampTo(v[1], 4.f), clampTo(v[2], 4.f), clampTo(v[3], 1.f)};
+    const f32 highlight = clampTo(v[4], 4.f);
+    if (g_gxState.surfacePbrParams != params || g_gxState.surfacePbrHighlight != highlight) {
+      g_gxState.surfacePbrParams = params;
+      g_gxState.surfacePbrHighlight = highlight;
+      g_gxState.dirty |= DirtyUniform;
+    }
+  } else if (subCmd == GX_AURORA_PORT_EMISSIVE) {
+    const f32 scale = reader.read<f32>();
+    const f32 clamped = scale >= 0.f ? (scale <= 32.f ? scale : 32.f) : (scale < 0.f ? 0.f : 1.f); // NaN -> 1
+    if (g_gxState.emissiveScale != clamped) {
+      g_gxState.emissiveScale = clamped;
+      g_gxState.dirty |= DirtyUniform;
+    }
+  } else if (subCmd == GX_AURORA_PORT_BLOCKING_DRAWS) {
+    const bool on = reader.read<u8>() != 0;
+    if (g_gxState.blockingDraws != on) {
+      g_gxState.blockingDraws = on;
+      // The next draw looks its pipeline up again, this time waiting for it.
+      g_gxState.dirty |= DirtyPipeline;
+    }
+  } else if (subCmd == GX_AURORA_PORT_WATER_RIPPLES) {
+    const f32 strength = reader.read<f32>();
+    const f32 clamped = strength >= 0.f ? (strength <= 8.f ? strength : 8.f) : 0.f; // NaN -> 0
+    if (g_gxState.waterRipples != clamped) {
+      if ((g_gxState.waterRipples > 0.f) != (clamped > 0.f)) {
+        g_gxState.dirty |= DirtyPipeline;
+      }
+      g_gxState.waterRipples = clamped;
+      g_gxState.dirty |= DirtyUniform;
     }
   } else if (subCmd == GX_AURORA_PORT_ENV_PROBE_LOOK) {
     const f32 level = reader.read<f32>();
@@ -1820,7 +1938,21 @@ void handle_aurora(ByteReader& reader) noexcept {
       word = reader.read<u32>();
     }
     std::memcpy(&params, words, sizeof(params));
-    if (gfx::volfog::record(params)) {
+    // The GX fog drawn as volumetric (volfog_gx.hpp): its density, light and tone from the GX fog set now;
+    // the colour comes in colorB (GX's own register may hold the black it gives additive blends).
+    const bool fromGx = (params.pad[0] & gfx::volfog::PortFlagFromGxFog) != 0;
+    bool fogged = true;
+    if (fromGx) {
+      const auto& gxFog = g_gxState.fog;
+      const float color[3] = {params.colorB[0], params.colorB[1], params.colorB[2]};
+      fogged = gxFog.type != GX_FOG_NONE;
+      gfx::volfog::from_gx_fog(params, static_cast<u32>(gxFog.type), gxFog.a, gxFog.b, gxFog.c, color);
+    }
+    if (fogged && gfx::volfog::record(params)) {
+      if (g_gxState.volFogFromGx != fromGx) {
+        g_gxState.volFogFromGx = fromGx;
+        g_gxState.dirty |= DirtyPipeline;
+      }
       // The draws after it fog themselves through the froxels it fills.
       // w: where the world's depth range starts; nearer is the viewmodel (vf_depth).
       const Vec4<float> fogParams{params.depth[0], params.fog[0], params.colorA[3], params.depth[2]};
@@ -1843,8 +1975,9 @@ void handle_aurora(ByteReader& reader) noexcept {
       g_gxState.dirty |= DirtyTextures;
     }
   } else if (subCmd == GX_AURORA_PORT_VOLUMETRIC_FOG_END) {
-    if (g_gxState.volFog) {
+    if (g_gxState.volFog || g_gxState.volFogFromGx) {
       g_gxState.volFog = false;
+      g_gxState.volFogFromGx = false;
       g_gxState.dirty |= DirtyPipeline;
     }
   } else if (subCmd == GX_AURORA_PORT_XRAY) {
@@ -2123,6 +2256,8 @@ void handle_aurora(ByteReader& reader) noexcept {
     Log.error("Unknown Aurora subcommand: {:04X}", subCmd);
   }
 }
+
+void clear_frame_arrays() noexcept { sFrameArrays.clear(); }
 
 void clear_draw_cache() noexcept {
   sDrawCache.bindGeneration = 0;

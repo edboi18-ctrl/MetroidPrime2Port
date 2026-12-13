@@ -648,6 +648,18 @@ void CFluidPlaneCPU::RenderSetup(const CStateManager& mgr, float alpha, const CT
 #endif
   CGX::SetNumTevStages(stage);
   const GXTevStageID last = static_cast< GXTevStageID >(stage - 1);
+#ifdef TARGET_PC
+  // Only the last stage's alpha (K0.a) reaches the output and no colour input reads an alpha
+  // register, so the earlier stages' alpha is dead; retail leaves whatever the previous draw set
+  // there, and each leftover combination keyed its own pipeline, a miss that hides the water while
+  // it compiles (issue #78). One fixed value keeps a fluid setup to one pipeline.
+  for (int i = 0; i < stage - 1; ++i) {
+    CGX::SetTevAlphaIn(static_cast< GXTevStageID >(i), GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO,
+                       GX_CA_ZERO);
+    CGX::SetTevAlphaOp(static_cast< GXTevStageID >(i), GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1,
+                       GX_TRUE, GX_TEVPREV);
+  }
+#endif
   CGX::SetTevAlphaIn(last, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST);
   CGX::SetTevAlphaOp(last, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
   CGX::SetTevKAlphaSel(last, GX_TEV_KASEL_K0_A);
@@ -662,6 +674,40 @@ void CFluidPlaneCPU::RenderSetup(const CStateManager& mgr, float alpha, const CT
     GXPortSetEnvProbeLook(
         static_cast< float >(PortOverlay::WaterReflectionBlur()) * PortOverlay::kReflectionLevelPerBlurPercent,
         static_cast< float >(PortOverlay::WaterReflectionStrength()) / 100.f);
+    // Ripples (GXPortSetWaterRipples): the water's own texture as a height, at GX_TEXMAP7 (free in
+    // these draws), on the gloss map's two scrolling layers (TEXCOORD0 and TEXCOORD1, generated from
+    // the position above whether or not there is a gloss map), so they drift as its sparkle does. The
+    // gloss map is the surface's sparkle pattern; without one, the colour warp map, else the colour map.
+    const CTexture* ripple = HasGlossMap()                                ? **mGlossMap
+                             : HasColorWarpMap() && mColorWarpMap.valid() ? **mColorWarpMap
+                             : HasColorMap() && mColorMap.valid()         ? **mColorMap
+                                                                          : nullptr;
+    const int ripples = PortOverlay::WaterRipples();
+    // The splashes' rings on this surface (GXPortSetWaterWaves, port_water_waves.h), their centres in
+    // GX's view space (CGraphics' view: x right, y forward, z up, as columns).
+    const CTransform4f& v = CGraphics::GetViewMatrix();
+    const CVector3f eye = v.GetTranslation();
+    const float axes[3][3] = {{v.Get00(), v.Get10(), v.Get20()},
+                              {v.Get02(), v.Get12(), v.Get22()},
+                              {-v.Get01(), -v.Get11(), -v.Get21()}};
+    float view[3][4];
+    for (int i = 0; i < 3; ++i) {
+      view[i][0] = axes[i][0];
+      view[i][1] = axes[i][1];
+      view[i][2] = axes[i][2];
+      view[i][3] = -(axes[i][0] * eye.GetX() + axes[i][1] * eye.GetY() + axes[i][2] * eye.GetZ());
+    }
+    const CAABox& box = water->GetTriggerBoundsWR();
+    float waves[GX_PORT_WATER_WAVE_ROWS][4];
+    const int waveCount = CFluidPlaneManager::PortPackWaves(
+        view, box.GetMinPoint().GetX(), box.GetMinPoint().GetY(), box.GetMaxPoint().GetX(),
+        box.GetMaxPoint().GetY(), box.GetMaxPoint().GetZ(), PortOverlay::WaterWaves(), waves);
+    GXPortSetWaterWaves(waves);
+    // The rippled variant samples GX_TEXMAP7 for either (with no ripples, at no strength).
+    if (ripple != nullptr && (ripples > 0 || waveCount > 0)) {
+      ripple->Load(GX_TEXMAP7, CTexture::kCM_Repeat);
+    }
+    GXPortSetWaterRipples(ripple != nullptr ? static_cast< float >(ripples) / 100.f : 0.f);
     CCubeMaterial::PortLoadProbe();
   }
 #endif
@@ -675,6 +721,12 @@ void CFluidPlaneCPU::Render(const CStateManager& mgr, float alpha, const CAABox&
   }
   const CScriptWater* water = TCastToConstPtr< CScriptWater >(mgr.GetObjectById(waterId));
   if (HasColorMap() || HasLightMap() || HasEnvMap() || HasGlossMap()) {
+#ifdef TARGET_PC
+    // Port: the water waits for its pipeline instead of being left out while a variant of its shader
+    // builds (a new fog, blend, reflection or ripple combination), which showed as the surface
+    // flickering out for a few frames. The first frame that needs a new one stalls instead.
+    GXPortSetBlockingDraws(GX_TRUE);
+#endif
     RenderSetup(mgr, alpha, xf, areaXf, bounds, water);
     CGX::ResetVtxDescv();
     CGX::SetVtxDesc(GX_VA_POS, GX_DIRECT);
@@ -691,6 +743,9 @@ void CFluidPlaneCPU::Render(const CStateManager& mgr, float alpha, const CAABox&
       GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
     }
     RenderCleanup();
+#ifdef TARGET_PC
+    GXPortSetBlockingDraws(GX_FALSE);
+#endif
   }
 }
 
@@ -701,6 +756,8 @@ void CFluidPlaneCPU::RenderCleanup() const {
 #ifdef TARGET_PC
   // RenderSetup's water reflection, off for what draws next.
   GXPortSetWaterReflection(-1);
+  GXPortSetWaterRipples(0.f);
+  GXPortSetWaterWaves(nullptr);
   GXPortSetEnvProbeLook(0.f, -1.f);
 #endif
 

@@ -394,6 +394,20 @@ extern "C" {
 // Port extension: how much of the PBR maps' lighting the following draws take (GXPortSetSurfacePBRStrength).
 // Payload: f32 strength.
 #define GX_AURORA_PORT_SURFACE_PBR_STRENGTH 0x0076
+// Port extension: how much GX_TEXMAP7's height on TEXCOORD0 and TEXCOORD1 ripples the following water
+// draws' reflection (GXPortSetWaterRipples). Payload: f32 strength, 0 off.
+#define GX_AURORA_PORT_WATER_RIPPLES 0x0077
+// Port extension: the following draws wait for their pipeline instead of being left out while it
+// builds (GXPortSetBlockingDraws). Payload: u8 on.
+#define GX_AURORA_PORT_BLOCKING_DRAWS 0x0078
+// Port extension: the waves on the following water draws (GXPortSetWaterWaves). Payload: 68 f32
+// (GX_PORT_WATER_WAVE_ROWS rows of 4).
+#define GX_AURORA_PORT_WATER_WAVES 0x0079
+// Port extension: the following draws' PBR map scales (GXPortSetSurfacePBRParams). Payload: 5 f32.
+#define GX_AURORA_PORT_SURFACE_PBR_PARAMS 0x007A
+// Port extension: how bright the following draws' glow stages are (GXPortSetEmissive). Payload: f32
+// scale.
+#define GX_AURORA_PORT_EMISSIVE 0x007B
 
 #define GX2_SET_POLYGON_OFFSET 0x1000
 

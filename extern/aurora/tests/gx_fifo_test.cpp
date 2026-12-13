@@ -13,6 +13,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <thread>
 
 using aurora::gx::g_gxState;
@@ -2989,6 +2990,135 @@ TEST_F(GXFifoTest, PortWaterReflection_DecodesStage) {
   GXPortSetWaterReflection(-1);
   decode_fifo(capture_fifo());
   EXPECT_EQ(g_gxState.waterReflect, 0);
+}
+
+// GXPortSetWaterRipples: the strength reaches the state (clamped to 0..8, NaN off) the pipeline config
+// and surface_pbr.w read.
+TEST_F(GXFifoTest, PortWaterRipples_DecodesClamped) {
+  GXPortSetWaterRipples(1.5f);
+  auto bytes = capture_fifo();
+  EXPECT_TRUE(has_aurora_cmd(bytes, GX_AURORA_PORT_WATER_RIPPLES));
+
+  reset_gx_state();
+  EXPECT_FLOAT_EQ(g_gxState.waterRipples, 0.f);
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.waterRipples, 1.5f);
+
+  GXPortSetWaterRipples(100.f);
+  decode_fifo(capture_fifo());
+  EXPECT_FLOAT_EQ(g_gxState.waterRipples, 8.f);
+  GXPortSetWaterRipples(std::numeric_limits<f32>::quiet_NaN());
+  decode_fifo(capture_fifo());
+  EXPECT_FLOAT_EQ(g_gxState.waterRipples, 0.f);
+  GXPortSetWaterRipples(-1.f);
+  decode_fifo(capture_fifo());
+  EXPECT_FLOAT_EQ(g_gxState.waterRipples, 0.f);
+}
+
+// GXPortSetWaterWaves: the rows reach the state the water_waves uniform takes; the count is clamped to
+// GX_PORT_WATER_WAVES (NaN or below 1: none), and none or some is a pipeline change.
+TEST_F(GXFifoTest, PortWaterWaves_DecodesClamped) {
+  f32 waves[GX_PORT_WATER_WAVE_ROWS][4] = {};
+  waves[0][0] = 2.f;
+  waves[1][0] = 1.f;
+  waves[1][3] = 0.05f;
+  waves[2][0] = 7.85f;
+  waves[4][2] = 1.5f;
+  GXPortSetWaterWaves(waves);
+  auto bytes = capture_fifo();
+  EXPECT_TRUE(has_aurora_cmd(bytes, GX_AURORA_PORT_WATER_WAVES));
+
+  reset_gx_state();
+  EXPECT_EQ(g_gxState.waterWaveCount, 0);
+  g_gxState.dirty = 0;
+  decode_fifo(bytes);
+  EXPECT_EQ(g_gxState.waterWaveCount, 2);
+  EXPECT_FLOAT_EQ(g_gxState.waterWaves[0].x(), 2.f);
+  EXPECT_FLOAT_EQ(g_gxState.waterWaves[1].w(), 0.05f);
+  EXPECT_FLOAT_EQ(g_gxState.waterWaves[2].x(), 7.85f);
+  EXPECT_FLOAT_EQ(g_gxState.waterWaves[4].z(), 1.5f);
+  EXPECT_NE(g_gxState.dirty & aurora::gx::DirtyPipeline, 0);
+
+  waves[0][0] = 100.f;
+  GXPortSetWaterWaves(waves);
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(g_gxState.waterWaveCount, GX_PORT_WATER_WAVES);
+  waves[0][0] = std::numeric_limits<f32>::quiet_NaN();
+  GXPortSetWaterWaves(waves);
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(g_gxState.waterWaveCount, 0);
+  GXPortSetWaterWaves(nullptr);
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(g_gxState.waterWaveCount, 0);
+  EXPECT_FLOAT_EQ(g_gxState.waterWaves[1].w(), 0.f);
+}
+
+// GXPortSetSurfacePBRParams: the scales reach the state surface_params and surface_pbr.x take,
+// clamped (occlusion to 1, the rest to 4; NaN and below 0 to 0).
+TEST_F(GXFifoTest, PortSurfacePbrParams_DecodesClamped) {
+  GXPortSetSurfacePBRParams(1.5f, 0.5f, 2.f, 0.25f, 3.f);
+  auto bytes = capture_fifo();
+  EXPECT_TRUE(has_aurora_cmd(bytes, GX_AURORA_PORT_SURFACE_PBR_PARAMS));
+
+  reset_gx_state();
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrParams.x(), 1.f);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrHighlight, 1.f);
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrParams.x(), 1.5f);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrParams.y(), 0.5f);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrParams.z(), 2.f);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrParams.w(), 0.25f);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrHighlight, 3.f);
+
+  GXPortSetSurfacePBRParams(9.f, -1.f, std::numeric_limits<f32>::quiet_NaN(), 5.f, 100.f);
+  decode_fifo(capture_fifo());
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrParams.x(), 4.f);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrParams.y(), 0.f);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrParams.z(), 0.f);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrParams.w(), 1.f);
+  EXPECT_FLOAT_EQ(g_gxState.surfacePbrHighlight, 4.f);
+}
+
+// GXPortSetEmissive: the glow stages' scale reaches the uniform's state, clamped to 0..32 (NaN draws
+// them as GX does).
+TEST_F(GXFifoTest, PortEmissive_DecodesClamped) {
+  GXPortSetEmissive(2.5f);
+  auto bytes = capture_fifo();
+  EXPECT_TRUE(has_aurora_cmd(bytes, GX_AURORA_PORT_EMISSIVE));
+
+  reset_gx_state();
+  EXPECT_FLOAT_EQ(g_gxState.emissiveScale, 1.f);
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.emissiveScale, 2.5f);
+
+  GXPortSetEmissive(100.f);
+  decode_fifo(capture_fifo());
+  EXPECT_FLOAT_EQ(g_gxState.emissiveScale, 32.f);
+  GXPortSetEmissive(-3.f);
+  decode_fifo(capture_fifo());
+  EXPECT_FLOAT_EQ(g_gxState.emissiveScale, 0.f);
+  GXPortSetEmissive(std::numeric_limits<f32>::quiet_NaN());
+  decode_fifo(capture_fifo());
+  EXPECT_FLOAT_EQ(g_gxState.emissiveScale, 1.f);
+}
+
+// GXPortSetBlockingDraws: the flag reaches the state the draw's pipeline lookup reads, and a change
+// makes the next draw look its pipeline up again.
+TEST_F(GXFifoTest, PortBlockingDraws_Decodes) {
+  GXPortSetBlockingDraws(GX_TRUE);
+  auto bytes = capture_fifo();
+  EXPECT_TRUE(has_aurora_cmd(bytes, GX_AURORA_PORT_BLOCKING_DRAWS));
+
+  reset_gx_state();
+  EXPECT_FALSE(g_gxState.blockingDraws);
+  g_gxState.dirty = 0;
+  decode_fifo(bytes);
+  EXPECT_TRUE(g_gxState.blockingDraws);
+  EXPECT_NE(g_gxState.dirty & aurora::gx::DirtyPipeline, 0);
+
+  GXPortSetBlockingDraws(GX_FALSE);
+  decode_fifo(capture_fifo());
+  EXPECT_FALSE(g_gxState.blockingDraws);
 }
 
 // --- GXLoadLightObjImm (XF 0x600-0x67F) ---

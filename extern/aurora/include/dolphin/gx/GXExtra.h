@@ -56,6 +56,38 @@ void GXPortSetEnvProbeLook(f32 level, f32 strength);
 // the probe is filled the stage keeps its own texture. A stage that doesn't read its texture's colour,
 // or a negative stage, turns it off.
 void GXPortSetWaterReflection(s32 stage);
+// Port extension: ripples on GXPortSetWaterReflection's water. The brightness of the texture loaded at
+// GX_TEXMAP7, read on TEXCOORD0 and TEXCOORD1 (two scrolling layers; both must be generated from the
+// position, GX_TG_MTX2x4 from GX_TG_POS, or there are no ripples), is a height field that tips the
+// surface's normal before it reflects the probe and sets the Fresnel: the slope is the height's change
+// over a texel either side, in the mip the pixel reads, times `strength` (0 off; 1 is a slope equal to
+// that change). Clamped to 0..8.
+void GXPortSetWaterRipples(f32 strength);
+// Port extension: while on, the following draws wait for their pipeline to be built (moved to the
+// front of the build queue) instead of being left out of the frames the build takes, as Aurora does
+// for any other draw. For the few draws whose absence shows, like a water surface that would flicker
+// out while a variant of its shader builds; the first frame that needs it stalls instead.
+void GXPortSetBlockingDraws(GXBool on);
+// Port extension: how the following draws read GXPortSetSurfacePBR's maps (the material editor's
+// overrides): the roughness and metal times their scales, the normal map's tilt times `normal` (kept
+// short of lying flat), the occlusion mixed in by `occlusion` (0 none, 1 as mapped), and the highlights
+// times `highlight` (over aurora_set_pbr_highlight's). All 1 is the maps as they are. Each is clamped
+// to 0..4 (occlusion 0..1).
+void GXPortSetSurfacePBRParams(f32 roughness, f32 metal, f32 normal, f32 occlusion, f32 highlight);
+// Port extension: how bright the following draws' light-emitting texels are. A glow stage (one that
+// adds an unlit texture from the model's UVs onto the previous colour: port_emissive_stages in
+// lib/gx/shader_info.cpp) has its texture colour times `scale` before the stage's clamp; 1 draws it
+// as GX does. Read from a uniform, so a change needs no new pipeline. Clamped to 0..32.
+void GXPortSetEmissive(f32 scale);
+// Port extension: expanding rings on GXPortSetWaterReflection's water (a splash's waves), which tip
+// its normal as GXPortSetWaterRipples' height does (they share the rippled variant). Row 0: x the
+// number of waves (0..GX_PORT_WATER_WAVES); then two rows a wave: (centre in view space xyz,
+// amplitude) and (wavenumber k, the crests' phase w t, the packet's radius R, its width s). A wave is
+// h(r) = amplitude exp(-((r - R) / s)^2) sin(k r - w t) at r from its centre, measured across the
+// surface; the normal tips against its slope (no scale: h is in view-space units).
+#define GX_PORT_WATER_WAVES 8
+#define GX_PORT_WATER_WAVE_ROWS (1 + 2 * GX_PORT_WATER_WAVES)
+void GXPortSetWaterWaves(const f32 waves[GX_PORT_WATER_WAVE_ROWS][4]);
 // Aurora extension: distance-field texturing for the following draws (see
 // GX_AURORA_SET_SDF). 0 turns it off.
 void GXSetSDF(u8 edge);
@@ -107,6 +139,11 @@ u32 GXPortCopySerial(void);
 // for it (AuroraConfig::residentGeometryMiB), it is sent every frame as before.
 void GXPortRetainResident(const void* data, u32 size);
 void GXPortReleaseResident(const void* data);
+// Port extension: `data`, retained, has changed: its GPU copy is taken again from what it holds now,
+// for the draws after this call (its count is kept). Nothing for data that isn't retained. For
+// what edits a model's arrays or display lists after it is made (the drawn button ring moves a
+// box's frame line), at the size it was retained with.
+void GXPortUpdateResident(const void* data);
 // Aurora extension: the PBR environment probe (see GX_AURORA_COPY_PROBE_FACE and
 // GX_AURORA_SET_PBR_PROBE).
 void GXCopyProbeFace(u32 face);
@@ -325,10 +362,20 @@ typedef struct {
   // max(0, it k + mask density) and the cap max(0, it k + mask cap).
   f32 regions[8][7][4];
   u32 regionCount;         // up to 8
-  u32 pad[3];
+  u32 pad[3];              // pad[0]: GX_PORT_FOG_* flags
   u32 volume;              // the ambient volume (GXPBRVolume id), 0 for none
 } GXPortFogParams;
 GXBool GXPortVolumetricFog(const GXPortFogParams* params);
+// pad[0] flags. GX_PORT_FOG_FROM_GX: the GX fog set now, drawn as volumetric (lib/gfx/volfog_gx.hpp):
+// Aurora fills the range, the density over distance (so the light let through to each depth is what
+// GX's fog lets through there), scatter, absorb, the light (colorB.rgb, which the caller sets to the
+// GX fog colour as given to GXSetFog, 0..1) and an identity tone; the caller gives the view, the
+// projection, the depth range, fog[0] and fog[3] above 0, and the shape and noise. The draws until
+// GXPortVolumetricFogEnd that GX would fog take it instead, per pixel, and those it leaves unfogged
+// stay so. Nothing is drawn while the GX fog is GX_FOG_NONE. GX_PORT_FOG_KEEP_SKY: the full-screen
+// pass leaves the far plane (the sky, its depth never written) alone.
+#define GX_PORT_FOG_FROM_GX 1u
+#define GX_PORT_FOG_KEEP_SKY 2u
 // The draws after GXPortVolumetricFog fog themselves as Remastered's transparents do, until this:
 // opaque ones per pixel as the full-screen pass, blended and additive ones per vertex (blended:
 // colour T + in-scatter, additive: colour T). Harmless when no fog was drawn.
@@ -338,9 +385,9 @@ void GXPortVolumetricFogEnd(void);
 // world's GX z range (depth[2] to depth[3]) are darkened where nearby geometry hides them, by the
 // obscurance computed at half size and smoothed along depth edges; nearer (the viewmodel) and the far
 // plane are left alone, and the effect fades out between fade start and end (view depth). The GX fog
-// current when the command is processed is taken as the world's: the fog colour's share of each pixel
-// is kept and only the surface under it is darkened (so dense fog, underwater above all, hides it as
-// it hides the surface). Ends the current pass. False when it could not be recorded (no core features, the HDR scene, draw-id view).
+// current when the command is processed is taken as the world's (set it to the world's around the
+// call if something drew with another since): the obscurance is weakened by the fog's share of each
+// pixel, so dense fog, underwater above all, hides it as it hides the surface. Ends the current pass. False when it could not be recorded (no core features, the HDR scene, draw-id view).
 // View space is GX's (x right, y up, z towards the camera).
 typedef struct {
   f32 frustum[4]; // left, right, top, bottom at a view depth of 1

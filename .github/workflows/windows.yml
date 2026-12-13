@@ -239,7 +239,7 @@ jobs:
         run: |
           cmake --build build-win --target gfx_recording_tests -j
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./build-win/extern/aurora/tests/gfx_recording_tests --gtest_brief=1 --gtest_filter='GxSurfacePbr.*:GxAmbientOcclusion.*'
+          ./build-win/extern/aurora/tests/gfx_recording_tests --gtest_brief=1 --gtest_filter='GxSurfacePbr.*:GxAmbientOcclusion.*:GxVolFogFromGx.*'
 
       # The settings self-test hangs on Windows before printing anything: give
       # every thread's stack of a run that is still alive after 15 s.
@@ -302,6 +302,42 @@ jobs:
           $license = @("$root/license.txt", "$root/LICENSE.txt") | Where-Object { Test-Path $_ } | Select-Object -First 1
           if ($license) { Copy-Item $license dist/licenses/openssl.txt }
           else { Invoke-WebRequest https://raw.githubusercontent.com/openssl/openssl/openssl-3.5/LICENSE.txt -OutFile dist/licenses/openssl.txt }
+
+      # The material editor (tools/material_editor, docs/MATERIAL_EDITOR.md) as one .exe beside the
+      # game, which it finds its settings and mods folder from; its Python sources go along too. x64
+      # only (it runs on Windows on Arm through emulation). Built with PyInstaller, which bundles the
+      # runner's Python and Tcl/Tk: their licences go into licenses/. A failure here leaves the
+      # game's package as it is (the Python sources still run with Python installed).
+      - name: Material editor
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/tools/material_editor | Out-Null
+          Copy-Item tools/material_editor/*.py dist/tools/material_editor/
+          Copy-Item docs/MATERIAL_EDITOR.md dist/MATERIAL_EDITOR.md
+          py -3 -m pip install --disable-pip-version-check --only-binary=:all: "pyinstaller>=6.11,<7"
+          if ($LASTEXITCODE) { throw "pip failed ($LASTEXITCODE)" }
+          # The 3D preview: PyOpenGL and pyopengltk draw it, Pillow reads the texture pack (PBR maps).
+          # Without them the editor still builds and works, the preview's place saying what's missing.
+          $preview = @("PyOpenGL>=3.1.7,<4", "pyopengltk>=0.0.4,<0.1", "pillow>=10,<14")
+          py -3 -m pip install --disable-pip-version-check --only-binary=:all: @preview
+          if ($LASTEXITCODE) { Write-Warning "The 3D preview's packages didn't install ($LASTEXITCODE): building without it" }
+          py -3 -m PyInstaller --noconfirm --onefile --windowed --name mp2_material_editor `
+            --distpath build-editor --workpath build-editor/work --specpath build-editor `
+            --paths tools --paths tools/pbr --paths tools/material_editor `
+            --hidden-import OpenGL.platform.win32 `
+            tools/material_editor/mp2_material_editor.py
+          if ($LASTEXITCODE) { throw "PyInstaller failed ($LASTEXITCODE)" }
+          Copy-Item build-editor/mp2_material_editor.exe dist/
+          $base = py -3 -c "import sys; print(sys.base_prefix)"
+          if (Test-Path "$base/LICENSE.txt") { Copy-Item "$base/LICENSE.txt" dist/licenses/python.txt }
+          $tcl = Get-ChildItem -Path "$base/tcl" -Recurse -Filter license.terms -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($tcl) { Copy-Item $tcl.FullName dist/licenses/tcl-tk.txt }
+          # The bundled packages' own licence files, from their installed metadata.
+          py -3 tools/material_editor/bundle_licenses.py dist/licenses PyOpenGL pyopengltk pillow
+          Get-Item dist/mp2_material_editor.exe | Format-List Name, Length
 
       # The port's own grant and notice, the vendored snapshots', every fetched
       # package's and packaging/licenses/, as the Linux packages collect them.

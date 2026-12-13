@@ -51,6 +51,9 @@ constexpr u8 kPortEnvProbeBit = 0x20;
 // GXPortSetWaterReflection: with it set, the low bits (kPortSurfacePbrStageMask) are the water's
 // reflecting TEV stage + 1 instead of a surface PBR stage (a water draw has no PBR maps).
 constexpr u8 kPortWaterBit = 0x40;
+// GXPortSetWaterRipples, with kPortWaterBit: GX_TEXMAP7's height on TEXCOORD0 and TEXCOORD1 tips the
+// water's normal (port_water_ripples).
+constexpr u8 kPortWaterRippleBit = 0x80;
 constexpr bool EnableNormalVisualization = false;
 constexpr bool EnableDebugPrints = false;
 constexpr bool UseReversedZ = true;
@@ -84,6 +87,8 @@ constexpr u32 MaxIndStages = GX_MAX_INDTEXSTAGE;
 constexpr u32 MaxIndTexMtxs = 3;
 constexpr u32 MaxVtxFmt = GX_MAX_VTXFMT;
 constexpr u32 MaxPnMtx = (GX_PNMTX9 / 3) + 1;
+// A texgen's GX_IDENTITY as its postex_mtx index in the uniform (past the last matrix).
+constexpr u32 TexMtxIdentity = MaxPnMtx + MaxTexMtx;
 constexpr u32 MaxIndexAttr = 12; // VA_POS -> VA_TEX7
 constexpr u32 MaxUniformSize = 8192; // WebGPU guarantees maxUniformBufferBindingSize >= 16384
 constexpr u32 XfRegCount = 0x58; // 0x1000-0x1057
@@ -416,7 +421,22 @@ struct GXState {
   u8 pbr = 0; // GX_AURORA_SET_PBR: above 1, a cost test (GXSetPBRCostTest)
   u8 surfacePbr = 0; // GX_AURORA_PORT_SURFACE_PBR: the relit TEV stage + 1 (GXPortSetSurfacePBR), 0 off
   u8 waterReflect = 0; // GX_AURORA_PORT_WATER_REFLECTION: the reflecting TEV stage + 1, 0 off
+  f32 waterRipples = 0.f; // GX_AURORA_PORT_WATER_RIPPLES: the ripples' slope scale, 0 off
+  bool blockingDraws = false; // GX_AURORA_PORT_BLOCKING_DRAWS: draws wait for their pipeline
+  // The volumetric fog (volFog) is the GX fog drawn as volumetric (volfog_gx.hpp's PortFlagFromGxFog):
+  // the draws GX fogs take it in place of their GX fog, per pixel; those GX leaves unfogged stay so.
+  bool volFogFromGx = false;
+  // GX_AURORA_PORT_WATER_WAVES (GXPortSetWaterWaves): the rows the rippled water's water_waves
+  // uniform takes, and how many waves they hold.
+  std::array<Vec4<float>, GX_PORT_WATER_WAVE_ROWS> waterWaves{};
+  u8 waterWaveCount = 0;
   f32 surfacePbrStrength = 1.f; // GX_AURORA_PORT_SURFACE_PBR_STRENGTH: 0 the stage's own result, 1 full PBR
+  // GX_AURORA_PORT_SURFACE_PBR_PARAMS: roughness, metal, normal and occlusion scales, then the
+  // highlight's (surface_params, and surface_pbr.x times it).
+  Vec4<float> surfacePbrParams{1.f, 1.f, 1.f, 1.f};
+  // GX_AURORA_PORT_EMISSIVE (GXPortSetEmissive): the glow stages' texture colour scale (emissive.x).
+  f32 emissiveScale = 1.f;
+  f32 surfacePbrHighlight = 1.f;
   bool envProbe = false; // GX_AURORA_PORT_ENV_PROBE: environment-mapped stages read the probe (GXPortSetEnvProbe)
   // GX_AURORA_PORT_ENV_PROBE_LOOK (GXPortSetEnvProbeLook): x the probe level, y the strength; y below 0
   // takes aurora_set_env_probe_look's (env_probe_look).
@@ -615,10 +635,17 @@ enum : u8 {
   VolFogAdditive = 2,   // added to the frame, per vertex: colour T
   VolFogOpaque = 3,     // not blended, per pixel: as the full-screen pass
   VolFogPremultiplied = 4, // ONE, INVSRCALPHA, per vertex: colour T + in-scatter alpha
+  // As 1, 2 and 4, read per pixel: under GX fog drawn as volumetric (GXState::volFogFromGx), where a big
+  // transparent quad (MP2's water is one quad over the whole pool) would interpolate per-vertex fog
+  // between corners far off or behind the camera.
+  VolFogBlendedPixel = 5,
+  VolFogAdditivePixel = 6,
+  VolFogPremultipliedPixel = 7,
 };
+inline bool vol_fog_per_pixel(u8 mode) noexcept { return mode == VolFogOpaque || mode >= VolFogBlendedPixel; }
 struct ShaderConfig {
-  // GX_FOG_NONE or, for every other type, GX_FOG_PERSP_LIN (pipeline_fog_type): the curve is the Fog
-  // uniform's, so a fog change (entering water) needs no new pipeline.
+  // GX_FOG_PERSP_LIN, or GX_FOG_NONE for a draw that never fogs (pipeline_fog): the curve, and
+  // whether there is fog at all, is the Fog uniform's, so a fog change needs no new pipeline.
   u8 fogType = GX_FOG_NONE;
   u8 vtxStride = 0;
   u8 lineMode : 2 = 0; // 1 = GX_LINES, 2 = GX_LINESTRIP, 3 = GX_POINTS
@@ -668,8 +695,20 @@ struct ShaderConfig {
   bool operator==(const ShaderConfig& rhs) const { return memcmp(this, &rhs, sizeof(*this)) == 0; }
 };
 static_assert(std::has_unique_object_representations_v<ShaderConfig>);
-constexpr u8 pipeline_fog_type(u32 fogType) noexcept {
-  return fogType == GX_FOG_NONE ? GX_FOG_NONE : GX_FOG_PERSP_LIN;
+// The fog as the pipeline sees it: GX_FOG_NONE only for the drawid view and the actor decal, which
+// never fog; every other draw takes the fogged pipeline and the Fog uniform's kind (0 = none)
+// turns it off, so a draw fogged in one room and not in another is one pipeline. The range
+// table only matters with fog on (a row recorded with fog none drops it).
+constexpr void pipeline_fog(ShaderConfig& config) noexcept {
+  if (config.drawId || config.actorDecal != 0) {
+    config.fogType = GX_FOG_NONE;
+    config.fogRangeEnabled = false;
+    return;
+  }
+  if (config.fogType == GX_FOG_NONE) {
+    config.fogRangeEnabled = false;
+  }
+  config.fogType = GX_FOG_PERSP_LIN;
 }
 // An alpha compare reference the shader reads from the alpha_ref uniform (ShaderInfo::usesAlphaRef).
 constexpr u32 AlphaRefUniform = 0x100;
@@ -703,6 +742,15 @@ constexpr void pipeline_tev_konst(ShaderConfig& config) noexcept {
     stage.kaSel = GX_TEV_KASEL_1;
   }
 }
+// GXSetDstAlpha's constant is the draw's blend constant (DrawData::dstAlpha); the pipeline only
+// tells off (UINT32_MAX) from on (issue #78: CCubeRenderer writes each area's PVS alpha there, and
+// every value keyed its own pipeline). Zero keys as on too: Replace or DualSource still writes the
+// zero constant, and without dual source the draw falls back to None as before.
+constexpr u32 pipeline_dst_alpha(u32 dstAlpha) noexcept {
+  return dstAlpha == UINT32_MAX ? dstAlpha : 0xFF;
+}
+// Resets what the shader never reads (shader_info.cpp), so draws differing only there share a pipeline.
+void pipeline_unused_inputs(ShaderConfig& config) noexcept;
 // Whether a draw samples the sun's shadow map: a lit PBR surface drawn in colour without per-pixel fog.
 inline bool shadow_receives(const ShaderConfig& sc) noexcept {
   return sc.shadow && (sc.pbr != 0 || sc.actorDecal != 0) && sc.volFog == VolFogNone && sc.depthOnly == 0 && sc.lineMode == 0 && !sc.drawId;
@@ -741,6 +789,8 @@ struct ShaderInfo {
   bool actorDecal : 1 = false;    // actor_decal: group 2 uses the shadow layout with the actor maps
   bool usesHdrTone : 1 = false;   // sceneHdr without pbr: hdr_tone (pbrTone) and hdr_tev_blend
   bool usesSurfacePbr : 1 = false; // port_surface_pbr_stage or port_env_probe_stages: surface_pbr, surface_probe
+  bool usesWaterRipples : 1 = false; // port_water_ripples: surface_pbr.w is the ripples' strength, water_waves the waves
+  bool usesEmissive : 1 = false;     // port_emissive_stages: the emissive uniform scales their texture colour
   bool usesTevKonst : 1 = false; // a stage reads a konst input: the tev_konst uniform
   bool usesAlphaRef : 1 = false;  // an alpha compare reference is AlphaRefUniform: the alpha_ref uniform
 };

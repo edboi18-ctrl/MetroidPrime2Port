@@ -235,10 +235,39 @@ int port_surface_pbr_stage(const ShaderConfig& config) noexcept {
   return -1;
 }
 
+// Whether the draw's shader has the per-pixel view-space position and normal (in.mv_pos, pp_nrm), which
+// the probe's reflections read: build_shader_info's lightingEnabled (with perPixelLight), which needs a
+// colour channel the TEV reads (sampledColorChannels) with its lighting on. A channel 0 lit but never
+// read (a pass that draws the model in one colour: a silhouette, a visor's) gives the shader no such
+// inputs, and the probe's code there was a WGSL error, which the device makes fatal. A stage reading a
+// lit channel's RASC or RASA counts here; the rarer ways (a texgen from a colour, emboss) don't, so such
+// a draw is refused, never broken.
+static bool port_has_lit_varyings(const ShaderConfig& config) noexcept {
+  for (u32 i = 0; i < config.tevStageCount && i < MaxTevStages; ++i) {
+    const auto& stage = config.tevStages[i];
+    if (stage.channelId == GX_COLOR_NULL || stage.channelId == GX_COLOR_ZERO || is_alpha_bump_channel(stage.channelId)) {
+      continue;
+    }
+    const auto& c = stage.colorPass;
+    const auto& a = stage.alphaPass;
+    const auto ras = [](GXTevColorArg arg) { return arg == GX_CC_RASC || arg == GX_CC_RASA; };
+    if (!ras(c.a) && !ras(c.b) && !ras(c.c) && !ras(c.d) && a.a != GX_CA_RASA && a.b != GX_CA_RASA &&
+        a.c != GX_CA_RASA && a.d != GX_CA_RASA) {
+      continue;
+    }
+    const u8 channel = color_channel(stage.channelId);
+    if (channel < 2 && (config.colorChannels[channel].lightingEnabled ||
+                        config.colorChannels[channel + GX_ALPHA0].lightingEnabled)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 u32 port_env_probe_stages(const ShaderConfig& config) noexcept {
   if (config.pbr != 0 || (config.pbrKind & kPortEnvProbeBit) == 0 || (config.pbrKind & kPortWaterBit) != 0 ||
       config.perPixelLight == 0 ||
-      !config.colorChannels[GX_COLOR0].lightingEnabled) {
+      !config.colorChannels[GX_COLOR0].lightingEnabled || !port_has_lit_varyings(config)) {
     return 0;
   }
   u32 stages = 0;
@@ -257,6 +286,58 @@ u32 port_env_probe_stages(const ShaderConfig& config) noexcept {
                          a.c == GX_CA_TEXA || a.d == GX_CA_TEXA;
     const auto& tcg = config.tcgs[stage.texCoordId];
     if (sampled && tcg.src == GX_TG_NRM && (tcg.type == GX_TG_MTX2x4 || tcg.type == GX_TG_MTX3x4)) {
+      stages |= 1u << i;
+    }
+  }
+  return stages;
+}
+
+u32 port_emissive_stages(const ShaderConfig& config) noexcept {
+  if (config.pbr != 0 || config.lineMode != 0 || (config.pbrKind & kPortWaterBit) != 0) {
+    return 0;
+  }
+  const auto lit = [](const auto& c) {
+    return c.a == GX_CC_RASC || c.b == GX_CC_RASC || c.c == GX_CC_RASC || c.a == GX_CC_RASA || c.b == GX_CC_RASA ||
+           c.c == GX_CC_RASA;
+  };
+  const auto readsPrev = [](const auto& c) {
+    return c.a == GX_CC_CPREV || c.b == GX_CC_CPREV || c.c == GX_CC_CPREV;
+  };
+  u32 stages = 0;
+  for (u32 i = 1; i < config.tevStageCount && i < MaxTevStages; ++i) {
+    const auto& stage = config.tevStages[i];
+    if (stage.texMapId == GX_TEXMAP_NULL || stage.texCoordId == GX_TEXCOORD_NULL || stage.texCoordId >= MaxTexCoord) {
+      continue;
+    }
+    const auto src = config.tcgs[stage.texCoordId].src;
+    if (src < GX_TG_TEX0 || src > GX_TG_TEX7) {
+      continue;
+    }
+    if (stage.colorOp.op != GX_TEV_ADD || stage.colorOp.outReg != GX_TEVPREV) {
+      continue;
+    }
+    const auto& c = stage.colorPass;
+    if (lit(c)) {
+      continue;
+    }
+    bool glow = false;
+    if (c.d == GX_CC_CPREV) {
+      glow = c.c == GX_CC_TEXC ? c.a == GX_CC_ZERO : (c.a == GX_CC_TEXC || c.b == GX_CC_TEXC);
+    } else if (c.d == GX_CC_TEXC) {
+      glow = c.a == GX_CC_CPREV || c.b == GX_CC_CPREV;
+    }
+    if (!glow) {
+      continue;
+    }
+    bool litLater = false;
+    for (u32 j = i + 1; j < config.tevStageCount && j < MaxTevStages; ++j) {
+      const auto& later = config.tevStages[j].colorPass;
+      if (readsPrev(later) && lit(later)) {
+        litLater = true;
+        break;
+      }
+    }
+    if (!litLater) {
       stages |= 1u << i;
     }
   }
@@ -284,7 +365,16 @@ int port_water_stage(const ShaderConfig& config) noexcept {
   return static_cast<int>(kind - 1u);
 }
 
-void apply_port_surface_flags(ShaderConfig& config, u8 surfacePbr, bool envProbe, u8 waterReflect) noexcept {
+bool port_water_ripples(const ShaderConfig& config) noexcept {
+  if ((config.pbrKind & kPortWaterRippleBit) == 0 || port_water_stage(config) < 0) {
+    return false;
+  }
+  const auto layer = [](const TcgConfig& tcg) { return tcg.type == GX_TG_MTX2x4 && tcg.src == GX_TG_POS; };
+  return layer(config.tcgs[GX_TEXCOORD0]) && layer(config.tcgs[GX_TEXCOORD1]);
+}
+
+void apply_port_surface_flags(ShaderConfig& config, u8 surfacePbr, bool envProbe, u8 waterReflect,
+                              bool waterRipples) noexcept {
   if (config.pbr != 0) {
     return;
   }
@@ -293,6 +383,11 @@ void apply_port_surface_flags(ShaderConfig& config, u8 surfacePbr, bool envProbe
     config.pbrKind = static_cast<u8>(kPortWaterBit | (waterReflect & kPortSurfacePbrStageMask));
     if (port_water_stage(config) < 0) {
       config.pbrKind = 0;
+    } else if (waterRipples) {
+      config.pbrKind |= kPortWaterRippleBit;
+      if (!port_water_ripples(config)) {
+        config.pbrKind &= static_cast<u8>(~kPortWaterRippleBit);
+      }
     }
     return;
   }
@@ -397,6 +492,14 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
+  if (port_water_ripples(config)) {
+    // GXPortSetWaterRipples: the height map and its two layers.
+    info.sampledTexCoords.set(GX_TEXCOORD0);
+    info.sampledTexCoords.set(GX_TEXCOORD1);
+    info.sampledTextures.set(GX_TEXMAP7);
+    info.usesWaterRipples = true;
+  }
+
   // Emboss bump needs its source texcoord generated and a light enabled
   for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
     if (!info.sampledTexCoords.test(i)) {
@@ -482,7 +585,14 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     // surface_pbr (highlight strength, the environment stages' probe level and weight) and
     // surface_probe (GXSetPBRProbe's view-to-probe rows and weight).
     info.usesSurfacePbr = true;
-    info.uniformSize += sizeof(Vec4<float>) + sizeof(Mat3x4<float>);
+    info.uniformSize += sizeof(Vec4<float>) * 2 + sizeof(Mat3x4<float>); // surface_pbr, surface_params, surface_probe
+    if (info.usesWaterRipples) {
+      info.uniformSize += sizeof(Vec4<float>) * GX_PORT_WATER_WAVE_ROWS; // water_waves
+    }
+  }
+  if (port_emissive_stages(config) != 0) {
+    info.usesEmissive = true;
+    info.uniformSize += sizeof(Vec4<float>); // emissive
   }
   if (config.pbr) {
     info.usesPbr = true;
@@ -533,6 +643,41 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     Log.fatal("Uniform size exceeds maximum: {} > {}", info.uniformSize, MaxUniformSize);
   }
   return info;
+}
+
+// The pipeline cache keys the whole config, so state the shader never reads split it: of 1741 seed
+// rows, 81 built a pipeline another row already had (tools/pipeline_key_audit.cpp). The game leaves
+// lighting set on a channel no stage reads, a texgen no stage samples, and a stage's channel when it
+// reads no rasterized colour. Those reset here, as does a texgen's matrix (the shader reads it from
+// texcoord_scale[i].z). Not channel 1 of a PBR draw, nor stage 0's channel:
+// pbr_func tells its projected-shadow stage by them whatever the stage reads.
+void pipeline_unused_inputs(ShaderConfig& config) noexcept {
+  const auto info = build_shader_info(config);
+  for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
+    if (info.sampledColorChannels.test(i) || (i == 1 && config.pbr != 0)) {
+      continue;
+    }
+    config.colorChannels[i] = {};
+    config.colorChannels[i + GX_ALPHA0] = {};
+  }
+  for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
+    if (!info.sampledTexCoords.test(i)) {
+      config.tcgs[i] = {};
+    }
+    // The texgen matrix comes from the uniform (texcoord_scale[i].z).
+    config.tcgs[i].mtx = GX_IDENTITY;
+  }
+  const auto rasC = [](GXTevColorArg arg) { return arg == GX_CC_RASC || arg == GX_CC_RASA; };
+  for (int i = 1; i < config.tevStageCount; ++i) {
+    auto& stage = config.tevStages[i];
+    const auto& c = stage.colorPass;
+    const auto& a = stage.alphaPass;
+    if (is_alpha_bump_channel(stage.channelId) || rasC(c.a) || rasC(c.b) || rasC(c.c) || rasC(c.d) ||
+        a.a == GX_CA_RASA || a.b == GX_CA_RASA || a.c == GX_CA_RASA || a.d == GX_CA_RASA) {
+      continue;
+    }
+    stage.channelId = GX_COLOR_NULL;
+  }
 }
 
 // A stage's konst input: rgb as its kcSel, alpha as its kaSel (a fraction, or a K register or one of
@@ -729,9 +874,19 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
       envLevel = g_gxState.envProbeLook.x();
       envStrength = g_gxState.envProbeLook.y();
     }
-    // w: GXPortSetSurfacePBRStrength.
-    buf.append(Vec4<float>{surface_pbr_highlight(), envLevel, envStrength, g_gxState.surfacePbrStrength});
+    // w: GXPortSetSurfacePBRStrength, or on rippled water (which has no PBR stage) GXPortSetWaterRipples.
+    buf.append(Vec4<float>{surface_pbr_highlight() * g_gxState.surfacePbrHighlight, envLevel, envStrength,
+                           info.usesWaterRipples ? g_gxState.waterRipples : g_gxState.surfacePbrStrength});
+    buf.append(g_gxState.surfacePbrParams);
     buf.append(g_gxState.pbrProbe);
+    if (info.usesWaterRipples) {
+      for (const auto& row : g_gxState.waterWaves) {
+        buf.append(row);
+      }
+    }
+  }
+  if (info.usesEmissive) {
+    buf.append(Vec4<float>{g_gxState.emissiveScale, 0.f, 0.f, 0.f});
   }
   if (info.usesPTTexMtx.any()) {
     for (int i = 0; i < info.usesPTTexMtx.size(); ++i) {
@@ -755,8 +910,14 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
       buf.append(v);
     }
   }
-  for (const auto& scale : g_gxState.texCoordScales) {
-    buf.append(Vec4{static_cast<f32>(scale.scaleS) + 1.0f, static_cast<f32>(scale.scaleT) + 1.0f, 0.0f, 0.0f});
+  static_assert(std::tuple_size_v<decltype(g_gxState.texCoordScales)> == MaxTexCoord);
+  for (u32 i = 0; i < MaxTexCoord; ++i) {
+    const auto& scale = g_gxState.texCoordScales[i];
+    // z: the texgen's matrix as a float index into postex_mtx (the shader reads it, the key does not).
+    const u32 mtx = g_gxState.tcgs[i].mtx;
+    const u32 mtxIdx = mtx == GX_IDENTITY ? TexMtxIdentity : mtx / 3;
+    buf.append(Vec4{static_cast<f32>(scale.scaleS) + 1.0f, static_cast<f32>(scale.scaleT) + 1.0f,
+                    static_cast<f32>(mtxIdx), 0.0f});
   }
   if (info.usedIndTexMtxs.any()) {
     for (u32 i = 0; i < MaxIndTexMtxs; ++i) {

@@ -153,6 +153,86 @@ TEST(GxSurfacePbr, WaterStageReflectsTheProbe) {
   EXPECT_GT(source.find("let pw_a2 = pw_a + pw_fe * (1.0 - pw_a);"), source.find("// TEV stage 3"));
   EXPECT_EQ(source.find("pp_nrm"), std::string::npos);
   EXPECT_EQ(source.find("pbrs_"), std::string::npos);
+  // Reflected off the normal, kept above the facet; no ripples unless asked for.
+  EXPECT_NE(source.find("let pw_ng = pw_n;"), std::string::npos);
+  EXPECT_NE(source.find("pw_r = pw_r + pw_ng * (2.0 * max(0.0, -dot(pw_r, pw_ng)));"), std::string::npos);
+  EXPECT_EQ(source.find("pr_g"), std::string::npos);
+  EXPECT_FALSE(info.usesWaterRipples);
+}
+
+// GXPortSetWaterRipples: GX_TEXMAP7's height on TEXCOORD0 and TEXCOORD1 tips the water's normal through
+// Schüler's cotangent frame, before the stages run, and the strength rides in surface_pbr.w.
+TEST(GxSurfacePbr, WaterRipplesTipTheNormal) {
+  auto config = water_config();
+  apply_port_surface_flags(config, 0, false, 4, true);
+  EXPECT_EQ(config.pbrKind, kPortWaterBit | kPortWaterRippleBit | 4);
+  EXPECT_EQ(port_water_stage(config), 3);
+  EXPECT_TRUE(port_water_ripples(config));
+  EXPECT_EQ(port_surface_pbr_stage(config), -1);
+  EXPECT_EQ(port_env_probe_stages(config), 0u);
+  const auto info = build_shader_info(config);
+  EXPECT_TRUE(info.usesWaterRipples);
+  EXPECT_TRUE(info.sampledTextures.test(GX_TEXMAP7));
+  EXPECT_TRUE(info.sampledTexCoords.test(GX_TEXCOORD0));
+  EXPECT_TRUE(info.sampledTexCoords.test(GX_TEXCOORD1));
+  const std::string source = build_shader_source(config);
+  EXPECT_NE(source.find("the water's normal tipped by GX_TEXMAP7's height on its two layers"), std::string::npos)
+      << source;
+  for (const char* layer : {"0", "1"}) {
+    SCOPED_TRACE(layer);
+    const std::string p = std::string("pr") + layer;
+    EXPECT_NE(source.find("let " + p + "_uv = tex" + layer + "_uv;"), std::string::npos);
+    EXPECT_NE(source.find("let " + p + "_t = pr_dp2perp * " + p + "_gx.x - pr_dp1perp * " + p + "_gy.x;"),
+              std::string::npos);
+    EXPECT_NE(source.find("textureSampleGrad(tex7, tex7_samp, " + p + "_uv + " + p + "_du, " + p + "_gx, " + p + "_gy)"),
+              std::string::npos);
+  }
+  EXPECT_NE(source.find("let pr_dp2perp = cross(-pw_dy, pw_n);"), std::string::npos);
+  EXPECT_NE(source.find("pw_n = normalize(pw_n - pr_g * clamp(ubuf.surface_pbr.w, 0.0, 8.0) - pw_wg);"), std::string::npos);
+  // After the layers' coordinates and the facet normal, before the stages and the blend.
+  EXPECT_GT(source.find("let pr0_uv = tex0_uv;"), source.find("var tex1_uv = "));
+  EXPECT_GT(source.find("let pr0_uv = tex0_uv;"), source.find("let pw_ng = pw_n;"));
+  EXPECT_LT(source.find("pw_n = normalize(pw_n - pr_g"), source.find("// TEV stage 0"));
+  EXPECT_LT(source.find("pw_n = normalize(pw_n - pr_g"), source.find("var pw_r = reflect(pw_v, pw_n);"));
+}
+
+// GXPortSetWaterWaves: the rippled variant carries the rings (water_waves), each tipping the normal
+// by its slope across the surface, after the texture's layers.
+TEST(GxSurfacePbr, WaterWavesTipTheNormal) {
+  auto config = water_config();
+  apply_port_surface_flags(config, 0, false, 4, true);
+  const auto info = build_shader_info(config);
+  ASSERT_TRUE(info.usesWaterRipples);
+  const std::string source = build_shader_source(config);
+  EXPECT_NE(source.find("water_waves: array<vec4f, 17>"), std::string::npos);
+  EXPECT_NE(source.find("let pw_wn = u32(ubuf.water_waves[0].x);"), std::string::npos);
+  EXPECT_NE(source.find("let pw_wdn = pw_wd - pw_ng * dot(pw_wd, pw_ng);"), std::string::npos);
+  EXPECT_NE(source.find("let pw_wdh = pw_wc.w * pw_wenv * (pw_wq.x * cos(pw_wph) - 2.0 * pw_wx / pw_ws2 * sin(pw_wph));"),
+            std::string::npos);
+  EXPECT_NE(source.find("pw_n = normalize(pw_n - pr_g * clamp(ubuf.surface_pbr.w, 0.0, 8.0) - pw_wg);"),
+            std::string::npos);
+  EXPECT_GT(source.find("let pw_wn = "), source.find("let pr1_uv = tex1_uv;"));
+  // The uniform: surface_pbr, surface_probe, then the waves.
+  EXPECT_LT(source.find("surface_probe: mat3x4f"), source.find("water_waves: array<vec4f, 17>"));
+}
+
+TEST(GxSurfacePbr, WaterRipplesNeedTheirLayers) {
+  {
+    // TEXCOORD1 isn't generated from the position: no ripples, the reflection stays.
+    auto config = water_config();
+    config.tcgs[GX_TEXCOORD1].src = GX_TG_TEX0;
+    apply_port_surface_flags(config, 0, false, 4, true);
+    EXPECT_EQ(config.pbrKind, kPortWaterBit | 4);
+    EXPECT_FALSE(port_water_ripples(config));
+    EXPECT_EQ(build_shader_source(config).find("pr_g"), std::string::npos);
+  }
+  {
+    // Not water: nothing.
+    auto config = water_config();
+    apply_port_surface_flags(config, 0, false, 0, true);
+    EXPECT_EQ(config.pbrKind, 0);
+    EXPECT_FALSE(port_water_ripples(config));
+  }
 }
 
 TEST(GxSurfacePbr, WaterStageRefusesStagesWithoutTheirTexture) {
@@ -225,6 +305,48 @@ TEST(GxSurfacePbr, ApplyFlagsAsADrawSetsThem) {
     config.pbrKind = 7;
     apply_port_surface_flags(config, 0, true);
     EXPECT_EQ(config.pbrKind, 7);
+  }
+}
+
+// A pass that draws the model in one colour (stage 0 = lerp(0, 0, TEXC): a silhouette's, a visor's)
+// with channel 0's lighting still on: the TEV reads no lit channel, so the shader gets no per-pixel
+// position or normal, and the probe's code there would be a WGSL error (fatal on the device). The
+// probe refuses it, and the shader doesn't name the missing inputs.
+TEST(GxSurfacePbr, ReflectionsNeedTheLitVaryings) {
+  // The pass's stages read neither the lit colour nor its alpha (a konst alpha).
+  const auto unlit = [](ShaderConfig& c) {
+    for (u32 i = 0; i < c.tevStageCount; ++i) {
+      c.tevStages[i].alphaPass = {GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST};
+    }
+  };
+  {
+    // The arm cannon's environment stage in such a pass: the probe leaves it alone.
+    auto gun = gun_config();
+    set_stage(gun.tevStages[0], GX_CC_ZERO, GX_CC_ZERO, GX_CC_TEXC, GX_CC_ZERO, GX_TEVPREV, 0);
+    unlit(gun);
+    EXPECT_EQ(port_env_probe_stages(gun), 0u);
+    EXPECT_EQ(build_shader_source(gun).find("in.mv_pos"), std::string::npos);
+  }
+  {
+    // Lit channel 0 read through its alpha (RASA, as a colour input) is enough.
+    auto gun = gun_config();
+    set_stage(gun.tevStages[0], GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASA, GX_CC_ZERO, GX_TEVPREV, 0);
+    unlit(gun);
+    EXPECT_EQ(port_env_probe_stages(gun), 1u << 2);
+    EXPECT_NE(build_shader_source(gun).find("in.mv_pos"), std::string::npos);
+  }
+  {
+    // 0x80 without the water bit, as a pipeline cache row from the build that had forced reflections
+    // may hold it: it means nothing now, and the shader reads no probe.
+    auto stale = model_config();
+    set_stage(stale.tevStages[0], GX_CC_ZERO, GX_CC_ZERO, GX_CC_TEXC, GX_CC_ZERO, GX_TEVPREV, 0);
+    unlit(stale);
+    stale.pbrKind = 0x80;
+    EXPECT_FALSE(port_water_ripples(stale));
+    EXPECT_EQ(port_env_probe_stages(stale), 0u);
+    const std::string source = build_shader_source(stale);
+    EXPECT_EQ(source.find("in.mv_pos"), std::string::npos);
+    EXPECT_EQ(source.find("pbr_cube"), std::string::npos);
   }
 }
 
@@ -308,6 +430,16 @@ TEST(GxSurfacePbr, RoomDiffuseStageIsRelit) {
             std::string::npos);
   EXPECT_NE(source.find("pbrs_spec *= min(vec3f(1.0), 1.0 / max(pbrs_feed, vec3f(1e-4))) * ubuf.surface_pbr.x;"),
             std::string::npos);
+  // GXPortSetSurfacePBRParams (the material editor): the maps' scales, after surface_pbr.
+  EXPECT_LT(source.find("surface_pbr: vec4f,"), source.find("surface_params: vec4f,"));
+  EXPECT_LT(source.find("surface_params: vec4f,"), source.find("surface_probe: mat3x4f,"));
+  EXPECT_NE(source.find("let pbrs_ts0 = (pbrs_nmap.rg * 1.9921875 - 1.0) * ubuf.surface_params.z;"), std::string::npos);
+  EXPECT_NE(source.find("let pbrs_ts = pbrs_ts0 * min(1.0, 0.999 * inverseSqrt(max(dot(pbrs_ts0, pbrs_ts0), 1e-8)));"),
+            std::string::npos);
+  EXPECT_NE(source.find("let pbrs_ao = mix(1.0, clamp(pbrs_orm.r, 0.0, 1.0), clamp(ubuf.surface_params.w, 0.0, 1.0));"),
+            std::string::npos);
+  EXPECT_NE(source.find("let pbrs_rough = clamp(pbrs_orm.g * ubuf.surface_params.x, 0.0, 1.0);"), std::string::npos);
+  EXPECT_NE(source.find("let pbrs_metal = clamp(pbrs_orm.b * ubuf.surface_params.y, 0.0, 1.0);"), std::string::npos);
 }
 
 TEST(GxSurfacePbr, ModelStageIsRelit) {
@@ -318,6 +450,92 @@ TEST(GxSurfacePbr, ModelStageIsRelit) {
   EXPECT_NE(source.find("let pbrs_base = max(vec3f(sampled0.rgb), vec3f(0.0));"), std::string::npos);
   EXPECT_NE(source.find("let pbrs_light = max(vec3f(rast0.rgb) - rast0.rgb + pbrs_rast, vec3f(0.0));"),
             std::string::npos);
+}
+
+// GXPortSetEmissive: the room's glow stage (PREV += glow, stage 2) has its texture scaled by the
+// emissive uniform; the lightmap and lit diffuse stages don't.
+TEST(GxSurfacePbr, GlowStageTakesTheEmissiveScale) {
+  auto config = room_config();
+  config.pbrKind = 0;
+  EXPECT_EQ(port_emissive_stages(config), 1u << 2);
+  const auto info = build_shader_info(config);
+  EXPECT_TRUE(info.usesEmissive);
+  const std::string source = build_shader_source(config);
+  EXPECT_NE(source.find("emissive: vec4f"), std::string::npos);
+  EXPECT_NE(source.find("(sampled2.rgb * ubuf.emissive.x)"), std::string::npos);
+  EXPECT_EQ(source.find("(sampled0.rgb * ubuf.emissive.x)"), std::string::npos);
+  EXPECT_EQ(source.find("(sampled1.rgb * ubuf.emissive.x)"), std::string::npos);
+  // With the PBR stage relit too: the two don't meet.
+  EXPECT_EQ(port_emissive_stages(room_config()), 1u << 2);
+  EXPECT_EQ(port_surface_pbr_stage(room_config()), 1);
+}
+
+TEST(GxSurfacePbr, GlowShapes) {
+  {
+    // CPREV + TEXC as a plain term: lerp(TEXC, KONST, 0).
+    auto config = room_config();
+    set_stage(config.tevStages[2], GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO, GX_CC_CPREV, GX_TEVPREV, 2);
+    EXPECT_EQ(port_emissive_stages(config), 1u << 2);
+  }
+  {
+    // TEXC + CPREV: the texture in d, the previous colour in the lerp.
+    auto config = room_config();
+    set_stage(config.tevStages[2], GX_CC_CPREV, GX_CC_ZERO, GX_CC_ZERO, GX_CC_TEXC, GX_TEVPREV, 2);
+    EXPECT_EQ(port_emissive_stages(config), 1u << 2);
+  }
+  {
+    // The texture as the factor of a lerp from 0: CPREV + KONST x TEXC.
+    auto config = room_config();
+    set_stage(config.tevStages[2], GX_CC_ZERO, GX_CC_KONST, GX_CC_TEXC, GX_CC_CPREV, GX_TEVPREV, 2);
+    EXPECT_EQ(port_emissive_stages(config), 1u << 2);
+  }
+}
+
+TEST(GxSurfacePbr, GlowRefusals) {
+  const auto refused = [](const ShaderConfig& config, const char* why) {
+    EXPECT_EQ(port_emissive_stages(config), 0u) << why;
+    EXPECT_FALSE(build_shader_info(config).usesEmissive) << why;
+    EXPECT_EQ(build_shader_source(config).find("ubuf.emissive"), std::string::npos) << why;
+  };
+  refused(model_config(), "a lit diffuse only");
+  refused(gun_config(), "an environment map (texgen from the normal)");
+  {
+    auto config = room_config();
+    set_stage(config.tevStages[2], GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_CPREV, GX_TEVPREV, 2);
+    refused(config, "lit: TEXC x RASC");
+  }
+  {
+    auto config = room_config();
+    config.tevStages[2].colorOp.outReg = GX_TEVREG1;
+    refused(config, "written to a register");
+  }
+  {
+    auto config = room_config();
+    config.tevStages[2].colorOp.op = GX_TEV_SUB;
+    refused(config, "subtracted");
+  }
+  {
+    auto config = room_config();
+    config.tcgs[2].src = GX_TG_POS;
+    refused(config, "a projected map");
+  }
+  {
+    auto config = room_config();
+    set_stage(config.tevStages[2], GX_CC_CPREV, GX_CC_KONST, GX_CC_TEXC, GX_CC_ZERO, GX_TEVPREV, 2);
+    refused(config, "a mask's blend: lerp(CPREV, KONST, TEXC)");
+  }
+  {
+    // Lit afterwards: PREV x RASC after the glow.
+    auto config = room_config();
+    config.tevStageCount = 4;
+    set_stage(config.tevStages[3], GX_CC_ZERO, GX_CC_CPREV, GX_CC_RASC, GX_CC_ZERO, GX_TEVPREV, 0);
+    refused(config, "lit by a later stage");
+  }
+  {
+    auto config = room_config();
+    config.pbr = 1;
+    refused(config, "GXSetPBR's draw");
+  }
 }
 
 TEST(GxSurfacePbr, OffLeavesTheShaderAlone) {
