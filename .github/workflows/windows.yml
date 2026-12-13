@@ -49,6 +49,26 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
 
+      # ccache-action unpacks the ccache it downloads with unzip, which the windows-11-vs2026-arm64
+      # image (20261207) does not have, so the arm64 job stopped there. Unpack the same ccache
+      # release with PowerShell and put it on PATH; the action ("install: detect") then uses it.
+      # The SHA-256 is the one the action pins for this ccache.exe (dist/restore/metadata.json).
+      # The x64 image has ccache already (C:\Strawberry\c\bin).
+      - name: Install ccache (arm64)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $name = 'ccache-4.13.6-windows-aarch64'
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/ccache/ccache/releases/download/v4.13.6/$name.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP -Force
+          $exe = Join-Path $env:RUNNER_TEMP "$name\ccache.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($hash -ne '01fd8dc542a97d71ba886a861ca26ba0343bd92356fde3c72db73da3e91840a6') { throw "$exe has SHA-256 $hash" }
+          & $exe --version
+          if ($LASTEXITCODE) { throw "$exe does not run" }
+          Split-Path $exe >> $env:GITHUB_PATH
+
       - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
         with:
           key: ${{ runner.os }}-clangcl${{ matrix.suffix }}

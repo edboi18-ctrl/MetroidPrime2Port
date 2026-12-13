@@ -23,8 +23,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Dawn is built from source (the prebuilt package aurora used is gone), and Dawn always configures
+      # its bundled GLFW on Linux with X11 and Wayland, which stops without the Xinerama headers.
+      # libxinerama-dev, libx11-xcb-dev and mesa-common-dev complete the list Dawn's own release
+      # workflow installs (.github/workflows/release.yml in the pinned Dawn source).
       - name: Dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build g++-14 libasound2-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgl-dev libfreetype-dev libpng-dev libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build g++-14 libasound2-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgl-dev libfreetype-dev libpng-dev libudev-dev libxinerama-dev libx11-xcb-dev mesa-common-dev
       - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
         with:
           key: linux-build
